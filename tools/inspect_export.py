@@ -2,7 +2,8 @@
 
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import stat
 import sys
 
 
@@ -18,15 +19,20 @@ def available(root: Path, name: object) -> bool:
     if not isinstance(name, str) or not name or "://" in name or "\0" in name:
         return False
     relative = Path(name)
-    if relative.is_absolute() or ".." in relative.parts:
+    windows = PureWindowsPath(name)
+    if (not relative.parts or relative.anchor or ".." in relative.parts
+            or windows.anchor or ".." in windows.parts
+            or any(PureWindowsPath(part).anchor for part in windows.parts)):
         return False
     current = root
     try:
         for part in relative.parts:
             current = current / part
-            if current.is_symlink():
+            entry = current.lstat()
+            attributes = getattr(entry, "st_file_attributes", 0)
+            if stat.S_ISLNK(entry.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 return False
-        return current.is_file()
+        return stat.S_ISREG(entry.st_mode)
     except OSError:
         return False
 
@@ -52,10 +58,14 @@ def self_destruct_notice(item: dict) -> str | None:
     return "Check the original chat for this self-destructing message."
 
 
+def reject_constant(_constant: str) -> None:
+    raise ValueError
+
+
 def inspect_export(path: Path) -> dict[str, int]:
     path = path.resolve(strict=True)
     with path.open(encoding="utf-8-sig") as stream:
-        chat = json.load(stream)
+        chat = json.load(stream, parse_constant=reject_constant)
     if (not isinstance(chat, dict) or chat.get("type") != "personal_chat"
             or not isinstance(chat.get("messages"), list) or "chats" in chat):
         raise ValueError

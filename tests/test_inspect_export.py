@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -72,6 +74,55 @@ class ExportCheck(unittest.TestCase):
         })
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["unavailable_media"], len(paths))
+
+    def test_safe_nested_paths_check_for_regular_files(self):
+        from tools.inspect_export import available
+
+        folder = self.root / "media"
+        folder.mkdir()
+        (folder / "picture.jpg").touch()
+        self.assertTrue(available(self.root, "media/picture.jpg"))
+        self.assertFalse(available(self.root, "media/absent.jpg"))
+        self.assertFalse(available(self.root, "media"))
+
+    def test_unsafe_paths_are_rejected_before_filesystem_lookup(self):
+        from tools.inspect_export import available
+
+        paths = (
+            "../outside.jpg", "/outside.jpg", r"\outside.jpg",
+            r"C:\outside.jpg", "C:outside.jpg", r"\\server\share\outside.jpg",
+            r"folder\..\outside.jpg", "folder/../outside.jpg",
+            "folder/Z:other/test.jpg", r"folder\Z:other\test.jpg",
+            r"folder/Z:\other/test.jpg", "https://example.org/pic",
+        )
+        with patch.object(Path, "lstat", side_effect=AssertionError("unsafe path lookup")):
+            with patch.object(Path, "stat", side_effect=AssertionError("unsafe path lookup")):
+                for name in paths:
+                    with self.subTest(name=name):
+                        self.assertFalse(available(self.root, name))
+
+    def test_directory_symlink_never_counts_as_available(self):
+        from tools.inspect_export import available
+
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "picture.jpg").touch()
+        (self.root / "linked").symlink_to(outside, target_is_directory=True)
+        self.assertFalse(available(self.root, "linked/picture.jpg"))
+
+    def test_reparse_point_stops_lookup_at_the_first_component(self):
+        from tools.inspect_export import available
+
+        junction = self.root / "junction"
+
+        def read_metadata(path):
+            self.assertEqual(path, junction)
+            return SimpleNamespace(st_mode=stat.S_IFDIR,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+        with patch.object(Path, "lstat", autospec=True, side_effect=read_metadata):
+            with patch.object(Path, "stat", side_effect=AssertionError("reparse target lookup")):
+                self.assertFalse(available(self.root, "junction/picture.jpg"))
 
     def test_self_destructing_media_counts_without_missing_files(self):
         (self.root / "present.jpg").touch()
@@ -162,6 +213,23 @@ class ExportCheck(unittest.TestCase):
     def test_rejects_bad_json_without_content(self):
         self.path.write_text('{"name": "private name", "messages": [', encoding="utf-8")
         self.assert_rejected(self.run_tool())
+
+    def test_rejects_nonstandard_json_constants_in_ignored_fields(self):
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                self.path.write_text(
+                    '{"type":"personal_chat", "messages":[{"type":"service", '
+                    '"ignored": ' + constant + ' }]}', encoding="utf-8",
+                )
+                self.assert_rejected(self.run_tool())
+
+    def test_accepts_ordinary_strings_matching_nonstandard_constants(self):
+        result = self.inspect({
+            "type": "personal_chat",
+            "messages": [{"type": "message", "text": "NaN Infinity -Infinity"}],
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["messages"], 1)
 
     def test_rejects_missing_export_without_path(self):
         self.assert_rejected(self.run_tool())

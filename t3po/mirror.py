@@ -5,7 +5,10 @@ from pathlib import Path
 import sqlite3
 import time
 
-from tools.inspect_export import available, export_media_kind, load_chat, self_destruct_notice
+from tools.inspect_export import (
+    available, export_media_kind, export_reply_id, export_text, load_chat, self_destruct_notice,
+    unprotected_messages,
+)
 from .speech import SpeechError, UkrainianSpeech
 from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
 
@@ -59,12 +62,7 @@ def _caption(item, owner):
     sender = "You" if item["from_id"] == f"user{owner}" else "Friend"
     timestamp = datetime.fromtimestamp(int(item["date_unixtime"]), timezone.utc)
     label = f"{sender} · {timestamp:%Y-%m-%d %H:%M} UTC"
-    text = item.get("text", "")
-    if isinstance(text, list):
-        text = "".join(p if isinstance(p, str) else p.get("text", "") for p in text)
-    if not isinstance(text, str):
-        raise ValueError
-    return (label + "\n" + text).strip()
+    return (label + "\n" + export_text(item)).strip()
 
 
 def _read_media(root: Path, ref) -> bytes | None:
@@ -203,17 +201,8 @@ class MediaMirror:
             raise SetupError("The export does not match the selected friend.")
         participants = {f"user{self.owner}", f"user{self.friend}"}
         selected = []
-        if chat.get("has_protected_content"):
-            return 0
-        protected = False
-        for item in chat["messages"]:
-            if item["type"] == "service":
-                if item.get("action") == "no_forwards_toggle":
-                    protected = item.get("new_value") is not False
-                continue
+        for item in unprotected_messages(chat):
             kind = export_media_kind(item)
-            if protected or item.get("has_protected_content"):
-                continue
             if not kind and not self_destruct_notice(item):
                 continue
             if (item.get("from_id") not in participants or type(item.get("id")) is not int
@@ -226,7 +215,7 @@ class MediaMirror:
         for item, kind in sorted(selected, key=lambda pair: pair[0]["id"]):
             if limit is not None and sent >= limit:
                 break
-            sent += self._deliver(item, kind, item.get("reply_to_message_id"), path.parent)
+            sent += self._deliver(item, kind, export_reply_id(item, self.friend), path.parent)
         return sent
 
     def incomplete(self) -> int:

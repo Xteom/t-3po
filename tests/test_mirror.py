@@ -205,6 +205,13 @@ class MirrorTests(unittest.TestCase):
         self.api.connection.assert_not_called()
         self.assertFalse(self.mirror.live(live("video", 1)))
 
+    def test_replay_does_not_link_to_matching_id_from_a_different_chat(self):
+        (self.root / "v.mp4").write_bytes(b"clip")
+        video = {"media_type": "video_file", "file": "v.mp4"}
+        path = self.archive(video, {**video, "reply_to_message_id": 1, "reply_to_peer_id": "channel500"})
+        self.assertEqual(self.mirror.replay(path), 2)
+        self.assertIsNone(self.api.send_media.call_args.kwargs["reply_to"])
+
     def test_ambiguous_media_failure_never_auto_retries(self):
         self.api.send_media.side_effect = TelegramError("network")
         with self.assertRaises(TelegramError):

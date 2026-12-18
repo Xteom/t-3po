@@ -1,4 +1,4 @@
-"""Mirror video and voice messages privately, with local Ukrainian speech translation."""
+"""Preview a Telegram chat offline or mirror video and voice messages privately."""
 
 import argparse
 from contextlib import closing
@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 
+from .history import PreviewError, preview_chat
 from .mirror import MediaMirror, SetupError, pair, paired_owner
 from .speech import SpeechError, UkrainianEnglish, UkrainianSpeech
 from .telegram import Telegram, TelegramError, TelegramRateLimit
@@ -17,11 +18,26 @@ from .telegram import Telegram, TelegramError, TelegramRateLimit
 PRIVATE = Path(__file__).resolve().parents[1] / "private"
 
 
+class PrivateParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        # argparse's default error includes raw arguments such as private file paths.
+        self.print_usage(sys.stderr)
+        self.exit(2, f"Check the arguments with {self.prog} --help. Quote paths containing spaces.\n")
+
+
 def options(argv):
-    parser = argparse.ArgumentParser(prog="python -m t3po", description=__doc__)
+    parser = PrivateParser(prog="python -m t3po", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", help="Translate one local clip without contacting Telegram")
     preview.add_argument("clip", type=Path)
+    sample = commands.add_parser("preview-chat", help="Preview a short chat sample offline in this terminal")
+    sample.add_argument("export", type=Path, help="Single-chat result.json")
+    sample.add_argument("--consent", action="store_true", help="Confirm permission to translate past messages locally")
+    sample.add_argument("--start", type=int, default=1, help="First eligible message number (default 1)")
+    sample.add_argument("--limit", type=int, default=5, help="Number to preview, from 1 to 20 (default 5)")
     commands.add_parser("pair", help="Verify the private destination using a one-time bot command")
     live = commands.add_parser("listen", help="Receive media from one connected chat until Ctrl+C")
     history = commands.add_parser("replay-media", help="Post one unprocessed exported clip unless --all is set")
@@ -50,6 +66,12 @@ def listen(mirror, api):
 
 
 def run(args):
+    if args.command == "preview-chat":
+        if not args.consent:
+            raise SetupError("Obtain permission to translate this history before using --consent.")
+        translate = UkrainianEnglish(PRIVATE / "models" / "uk-en")
+        print(preview_chat(args.export, translate, args.start, args.limit))
+        return
     model = os.environ.get("T3PO_MODEL", str(PRIVATE / "models" / "medium"))
     speech = UkrainianSpeech(model, translator=UkrainianEnglish(PRIVATE / "models" / "uk-en"))
     if args.command == "preview":
@@ -103,7 +125,7 @@ def main(argv=None):
         run(args)
     except KeyboardInterrupt:
         print("Stopped.")
-    except SetupError as error:
+    except (SetupError, PreviewError) as error:
         print(error, file=sys.stderr)
         return 2
     except TelegramError:

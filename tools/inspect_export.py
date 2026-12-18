@@ -90,6 +90,49 @@ def load_chat(path: Path) -> dict:
     return chat
 
 
+def unprotected_messages(chat: dict):
+    """Apply export protection changes in message ID order, even for shuffled files."""
+    if chat.get("has_protected_content"):
+        return
+    items = chat["messages"]
+    if any(m["type"] == "service" and m.get("action") == "no_forwards_toggle" for m in items):
+        ids = [m.get("id") for m in items]
+        if any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError
+        items = sorted(items, key=lambda m: m["id"])
+    protected = False
+    for item in items:
+        if item["type"] == "service":
+            if item.get("action") == "no_forwards_toggle":
+                protected = item.get("new_value") is not False
+        elif not protected and not item.get("has_protected_content"):
+            yield item
+
+
+def export_reply_id(item: dict, friend: int) -> int | None:
+    """A message number is meaningful only inside its own chat."""
+    if "reply_to_peer_id" in item and item["reply_to_peer_id"] != f"user{friend}":
+        return None
+    parent = item.get("reply_to_message_id")
+    return parent if type(parent) is int and parent > 0 else None
+
+
+def export_text(item: dict) -> str:
+    """Flatten Telegram's plain and formatted text without following entity links."""
+    text = item.get("text", "")
+    if isinstance(text, str):
+        return text
+    if not isinstance(text, list):
+        raise ValueError
+    parts = []
+    for part in text:
+        value = part.get("text") if isinstance(part, dict) else part
+        if not isinstance(value, str):
+            raise ValueError
+        parts.append(value)
+    return "".join(parts)
+
+
 def inspect_export(path: Path) -> dict[str, int]:
     path = path.resolve(strict=True)
     chat = load_chat(path)

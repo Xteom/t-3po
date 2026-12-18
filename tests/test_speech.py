@@ -79,6 +79,33 @@ class Translation(unittest.TestCase):
             self.assertEqual(model.translate_batch.call_args.args[0], [["▁Привіт", "!", "</s>"]])
             decoder.decode.assert_called_once_with(["▁Hello", "!"])
 
+    def test_long_text_translation_submits_every_token_in_bounded_chunks(self):
+        translate = speech.UkrainianEnglish("models/uk-en")
+        translate.model, translate.source, translate.target = Mock(), Mock(), Mock()
+        words = [f"▁слово{n}" for n in range(900)]
+        translate.source.encode.return_value = words
+        translate.model.translate_batch.side_effect = lambda batch, **kwargs: [
+            SimpleNamespace(hypotheses=[chunk[:-1]]) for chunk in batch
+        ]
+        translate.target.decode.side_effect = " ".join
+        self.assertEqual(translate("long text"), " ".join(words))
+        chunks = [chunk for c in translate.model.translate_batch.call_args_list for chunk in c.args[0]]
+        self.assertTrue(all(len(chunk) <= 400 and chunk[-1] == "</s>" for chunk in chunks))
+        self.assertEqual([word for chunk in chunks for word in chunk[:-1]], words)
+
+    def test_long_passage_preserves_sentence_boundaries_including_the_last_sentence(self):
+        translate = speech.UkrainianEnglish("models/uk-en")
+        translate.model, translate.source, translate.target = Mock(), Mock(), Mock()
+        translate.source.encode.return_value = ["▁Добрий", "▁день", "!"] * 120 + ["▁Лондон", "."]
+        translate.model.translate_batch.side_effect = lambda batch, **kwargs: [
+            SimpleNamespace(hypotheses=[chunk[:-1]]) for chunk in batch
+        ]
+        translate.target.decode.side_effect = " ".join
+        self.assertTrue(translate("long passage").endswith("▁Лондон ."))
+        chunks = [chunk for c in translate.model.translate_batch.call_args_list for chunk in c.args[0]]
+        self.assertTrue(all(chunk[-2] in ("!", ".") for chunk in chunks))
+        self.assertEqual(chunks[-1], ["▁Лондон", ".", "</s>"])
+
     def test_no_speech_never_loads_whisper(self):
         self.vad.return_value = []
         self.assertEqual(speech.UkrainianSpeech().translate(b"media"), "")

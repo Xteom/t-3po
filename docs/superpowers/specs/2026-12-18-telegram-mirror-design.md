@@ -2,7 +2,7 @@
 
 The owner reads and replies in a private chat with T-3PO. Their friend keeps using the existing chat. Her Ukrainian messages stay there, and the owner's replies reach her in English. Only the owner writes replies. Translation never authors a response.
 
-**Implementation status.** This document describes the full project. The current release includes the offline checker, private pairing, media-only history replay and a receive-only listener. The [setup guide](../../../README.md) describes the available commands. Sending messages to the friend remains disabled.
+**Implementation status.** This document describes the full project. The current release includes the offline checker, chronological text and caption preview, private pairing, media-only history replay and a receive-only media listener. The [setup guide](../../../README.md) describes the available commands. Full history posting and sending messages to the friend remain disabled.
 
 ## 1. Import before enabling live replies
 

@@ -80,8 +80,26 @@ def _speech_spans(block):
         yield block[span["start"]:span["end"]]
 
 
+def _translation_chunks(tokens):
+    """Keep short turns together and split longer passages at sentence or word boundaries."""
+    start = 0
+    while start < len(tokens):
+        end = min(start + 320, len(tokens))
+        if len(tokens) > 128:
+            boundary = next((i for i in range(start + 1, end + 1)
+                             if tokens[i - 1].endswith((".", "!", "?", "…"))
+                             and (i == len(tokens) or tokens[i].startswith("▁"))), None)
+            if boundary:
+                end = boundary
+            elif end < len(tokens):
+                end = next((i for i in range(end, start + 160, -1)
+                            if tokens[i].startswith("▁")), end)
+        yield tokens[start:end] + ["</s>"]
+        start = end
+
+
 class UkrainianEnglish:
-    """Lazy local OPUS-MT translator for recognized Ukrainian sentences."""
+    """Lazy local OPUS-MT translator for Ukrainian speech, messages and captions."""
 
     def __init__(self, directory: str | Path):
         self.directory = Path(directory)
@@ -95,9 +113,12 @@ class UkrainianEnglish:
             self.source = SentencePieceProcessor(model_file=str(self.directory / "source.spm"))
             self.target = SentencePieceProcessor(model_file=str(self.directory / "target.spm"))
             self.model = Translator(str(self.directory), device="cpu", compute_type="int8")
-        tokens = self.source.encode(text, out_type=str) + ["</s>"]
-        result = self.model.translate_batch([tokens], beam_size=5)[0]
-        return self.target.decode(result.hypotheses[0]).strip()
+        tokens = self.source.encode(text, out_type=str)
+        if not tokens:
+            return ""
+        results = self.model.translate_batch(list(_translation_chunks(tokens)), max_batch_size=16,
+                                             beam_size=5, max_decoding_length=512)
+        return " ".join(self.target.decode(r.hypotheses[0]).strip() for r in results).strip()
 
 
 class UkrainianSpeech:

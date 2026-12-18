@@ -13,7 +13,7 @@
 - No credentials, network calls or writes to the archive.
 - Report aggregate counts and missing media without displaying message text, names or identifiers.
 - Reject account-wide exports. Do not follow external URLs or media paths outside the export.
-- Use only fictional data in tests. The full project sequence and owner actions are in the [setup guide](../../../README.md#who-does-what).
+- Use only fictional data in tests. The current owner actions are in the [setup guide](../../../README.md#prepare-a-single-chat-export).
 
 ---
 

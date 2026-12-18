@@ -1,0 +1,6 @@
+# The aggregate-only export checker still needs only the standard library.
+faster-whisper==1.2.1
+av>=14,<20
+ctranslate2>=4.0,<5
+sentencepiece>=0.2,<0.3
+requests>=2.32,<3

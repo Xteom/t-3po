@@ -1,0 +1,108 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from t3po import __main__ as cli
+from t3po.telegram import TelegramError
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.settings = patch.object(cli, "PRIVATE", self.root)
+        self.settings.start()
+        self.addCleanup(self.settings.stop)
+        env = patch.dict(os.environ, {"T3PO_BOT_TOKEN": "9:fictional"})
+        env.start()
+        self.addCleanup(env.stop)
+        api = patch.object(cli, "Telegram")
+        self.constructor = api.start()
+        self.addCleanup(api.stop)
+        self.bootstrap = Mock()
+        self.bootstrap.bot_id.return_value = 9
+        self.owner = Mock(owner_id=23)
+        self.owner.send_media.return_value = 101
+        self.owner.send_text.return_value = 102
+        self.constructor.side_effect = lambda token, owner_id=None: self.owner if owner_id == 23 else self.bootstrap
+        local = patch.object(cli, "UkrainianSpeech")
+        self.speech = local.start().return_value
+        self.addCleanup(local.stop)
+        self.speech.translate.return_value = "Tomorrow is Monday."
+        self.out = io.StringIO()
+
+    def call(self, *args):
+        with redirect_stdout(self.out), redirect_stderr(self.out):
+            return cli.main(list(args))
+
+    def pair(self):
+        self.bootstrap.updates.return_value = [{
+            "update_id": 12, "message": {"chat": {"id": 23, "type": "private"},
+            "from": {"id": 23}, "text": "/start sample"},
+        }]
+        with patch.object(cli.secrets, "token_urlsafe", return_value="sample"):
+            self.assertEqual(self.call("pair"), 0)
+        self.assertIn("/start sample", self.out.getvalue())
+        self.assertNotIn("9:fictional", self.out.getvalue())
+
+    def test_preview_runs_without_telegram_or_database(self):
+        voice = self.root / "voice.ogg"
+        voice.write_bytes(b"voice")
+        self.assertEqual(self.call("preview", str(voice)), 0)
+        self.speech.translate.assert_called_once_with(b"voice")
+        self.assertIn("Tomorrow is Monday.", self.out.getvalue())
+        self.assertEqual(list(self.root.iterdir()), [voice])
+        self.constructor.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_pairing_database_is_owner_only_in_an_existing_models_folder(self):
+        self.root.chmod(0o755)
+        self.pair()
+        self.assertEqual((self.root / "mirror.sqlite3").stat().st_mode & 0o777, 0o600)
+
+    def test_consent_and_pairing_precede_processing(self):
+        self.assertEqual(self.call("listen", "--friend-id", "45"), 2)
+        self.constructor.assert_not_called()
+        self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 2)
+        self.owner.updates.assert_not_called()
+        self.speech.translate.assert_not_called()
+
+    def test_first_replay_sends_one_to_paired_owner(self):
+        self.pair()
+        file = self.root / "video.mp4"
+        file.write_bytes(b"video")
+        path = self.root / "result.json"
+        path.write_text(json.dumps({"type": "personal_chat", "id": 45, "messages": [
+            {"id": n, "from_id": "user45", "type": "message", "date_unixtime": "123456789",
+             "media_type": "video_file", "file": "video.mp4"} for n in (1, 2)
+        ]}), encoding="utf8")
+        self.assertEqual(self.call("replay-media", str(path), "--friend-id", "45", "--consent"), 0)
+        self.owner.send_media.assert_called_once()
+        self.owner.send_text.assert_called_once()
+        self.assertEqual(self.owner.send_text.call_args.kwargs["reply_to"], 101)
+        self.assertNotIn("Tomorrow is Monday.", self.out.getvalue())
+
+    def test_listen_consumes_only_incoming_media_and_advances_offset(self):
+        self.pair()
+        self.owner.connection.return_value = {"id": "c", "user": {"id": 23},
+                                              "is_enabled": True, "user_chat_id": 23}
+        self.owner.updates.side_effect = [[{"update_id": 9, "message": {"text": "Never relay me"}},
+            {"update_id": 10, "business_message": {"chat": {"type": "private", "id": 45},
+             "message_id": 12, "from": {"id": 45}, "business_connection_id": "c",
+             "video_note": {"file_id": "abc"}}}], KeyboardInterrupt]
+        self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 0)
+        self.owner.updates.assert_called_with(11)
+        self.assertEqual(self.owner.send_media.call_args.args, ("video_note", "abc"))
+        self.owner.send_text.assert_called_once()
+        self.assertNotIn("Never relay", str(self.owner.send_text.call_args))
+
+    def test_no_secrets_in_errors(self):
+        self.bootstrap.bot_id.side_effect = TelegramError("9:fictional")
+        self.assertEqual(self.call("pair"), 2)
+        self.assertNotIn("9:fictional", self.out.getvalue())

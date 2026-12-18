@@ -1,0 +1,236 @@
+"""Route one chat's media to its paired owner. Never send as a business account."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+import time
+
+from tools.inspect_export import available, export_media_kind, load_chat, self_destruct_notice
+from .speech import SpeechError, UkrainianSpeech
+from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
+
+
+class SetupError(Exception):
+    """The local destination or source cannot be verified."""
+
+
+def paired_owner(db: sqlite3.Connection, bot: int) -> int | None:
+    db.execute("CREATE TABLE IF NOT EXISTS pairing (bot INTEGER PRIMARY KEY, owner INTEGER NOT NULL)")
+    row = db.execute("SELECT owner FROM pairing WHERE bot = ?", (bot,)).fetchone()
+    return row[0] if row else None
+
+
+def pair(db: sqlite3.Connection, bot: int, api: Telegram, challenge: str) -> int:
+    """Accept the fresh one-time challenge only in a human's direct bot chat."""
+    if paired_owner(db, bot) is not None:
+        raise SetupError("This bot is already paired.")
+    offset = None
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        for update in api.updates(offset, timeout=10):
+            offset = update["update_id"] + 1
+            msg = update.get("message", {})
+            sender = msg.get("from", {})
+            owner = sender.get("id")
+            chat = msg.get("chat", {})
+            if (msg.get("text") == "/start " + challenge and not sender.get("is_bot")
+                    and type(owner) is int and owner > 0 and owner == chat.get("id")
+                    and chat.get("type") == "private" and "forward_origin" not in msg
+                    and "business_connection_id" not in msg):
+                with db:
+                    db.execute("INSERT INTO pairing VALUES (?, ?)", (bot, owner))
+                return owner
+    raise SetupError("Pairing expired. Start pairing again for a new code.")
+
+
+def _live_kind(msg):
+    if "animation" in msg:
+        return None
+    for kind in ("voice", "video", "video_note"):
+        if isinstance(msg.get(kind), dict):
+            return kind
+    document = msg.get("document")
+    if isinstance(document, dict) and str(document.get("mime_type", "")).startswith("video/"):
+        return "document"
+    return None
+
+
+def _caption(item, owner):
+    sender = "You" if item["from_id"] == f"user{owner}" else "Friend"
+    timestamp = datetime.fromtimestamp(int(item["date_unixtime"]), timezone.utc)
+    label = f"{sender} · {timestamp:%Y-%m-%d %H:%M} UTC"
+    text = item.get("text", "")
+    if isinstance(text, list):
+        text = "".join(p if isinstance(p, str) else p.get("text", "") for p in text)
+    if not isinstance(text, str):
+        raise ValueError
+    return (label + "\n" + text).strip()
+
+
+def _read_media(root: Path, ref) -> bytes | None:
+    if not available(root, ref):
+        return None
+    try:
+        with (root / ref).open("rb") as stream:
+            data = stream.read(50 * 1024 * 1024 + 1)
+        return data if 0 < len(data) <= 50 * 1024 * 1024 else None
+    except OSError:
+        return None
+
+
+class MediaMirror:
+    def __init__(self, db: sqlite3.Connection, bot: int, friend: int, api: Telegram,
+                 speech: UkrainianSpeech, *, interval: float = 0):
+        owner = paired_owner(db, bot)
+        if (not owner or owner != api.owner_id or type(friend) is not int
+                or friend <= 0 or friend == owner):
+            raise SetupError("Verify the paired owner and the separate friend's numeric ID.")
+        self.db, self.api, self.speech = db, api, speech
+        self.owner, self.friend = owner, friend
+        self.scope = (bot, owner, friend)
+        self.interval, self.next_post = interval, 0.0
+        db.execute("""CREATE TABLE IF NOT EXISTS media (
+            bot INTEGER, owner INTEGER, friend INTEGER, original INTEGER,
+            mirror INTEGER, done INTEGER DEFAULT 0,
+            PRIMARY KEY (bot, owner, friend, original))""")
+
+    def _post(self, send, *args, **kwargs):
+        delay = self.next_post - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            posted = send(*args, **kwargs)
+        except TelegramRateLimit as rejected:
+            # Only a confirmed rejection can be retried safely.
+            time.sleep(rejected.retry_after)
+            posted = send(*args, **kwargs)
+        self.next_post = time.monotonic() + self.interval
+        return posted
+
+    def _lookup(self, original):
+        row = self.db.execute(
+            "SELECT mirror FROM media WHERE (bot, owner, friend, original) = (?, ?, ?, ?)",
+            (*self.scope, original),
+        ).fetchone()
+        return row[0] if row else None
+
+    def _deliver(self, item, kind, parent=None, root=None):
+        silent = root is not None
+        original = item["id"]
+        key = (*self.scope, original)
+        if item.get("has_protected_content"):
+            return False
+        notice = self_destruct_notice(item)
+        if silent and not notice:
+            caption = _caption(item, self.owner)
+        else:
+            caption = item.get("caption", "") if not notice else ""
+        # Commit before contacting Telegram. A timeout must never trigger a duplicate post.
+        with self.db:
+            claimed = self.db.execute(
+                "INSERT OR IGNORE INTO media(bot, owner, friend, original) VALUES (?,?,?,?)", key)
+        if not claimed.rowcount:
+            return False
+        if not notice:
+            source = _read_media(root, item.get("file")) if silent else item.get("file_id")
+            if not source:
+                notice = "Media unavailable. Check the original chat."
+        if notice:
+            posted = self._post(self.api.send_text, notice, silent=silent)
+        else:
+            reply = self._lookup(parent) if type(parent) is int else None
+            posted = self._post(self.api.send_media, kind, source, caption=caption[:1024],
+                                reply_to=reply, silent=silent)
+        with self.db:
+            self.db.execute("UPDATE media SET mirror=? WHERE (bot,owner,friend,original)=(?,?,?,?)",
+                            (posted, *key))
+        if not notice:
+            extra = caption if kind == "video_note" else caption[1024:]
+            if extra:
+                self._reply(extra, posted, silent)
+            try:
+                audio = source if silent else self.api.download(source)
+                translation = self.speech.translate(audio)
+            except (SpeechError, TelegramError):
+                self._reply("Audio translation unavailable. You can still play the original above.",
+                            posted, silent)
+            else:
+                if translation.strip():
+                    self._reply("Ukrainian → English\n" + translation.strip(), posted, silent)
+        with self.db:
+            self.db.execute("UPDATE media SET done=1 WHERE (bot,owner,friend,original)=(?,?,?,?)", key)
+        return True
+
+    def _reply(self, text, posted, silent):
+        for start in range(0, len(text), 4096):
+            self._post(self.api.send_text, text[start:start + 4096], reply_to=posted, silent=silent)
+
+    def live(self, update: dict) -> bool:
+        """Filter before any file download or speech processing."""
+        msg = update.get("business_message")
+        if not isinstance(msg, dict) or msg.get("has_protected_content"):
+            return False
+        chat = msg.get("chat", {})
+        connection_id = msg.get("business_connection_id")
+        kind = _live_kind(msg)
+        if (not kind or not connection_id or chat.get("type") != "private"
+                or chat.get("id") != self.friend or chat.get("has_protected_content")
+                or msg.get("from", {}).get("id") not in (self.friend, self.owner)
+                or type(msg.get("message_id")) is not int or msg["message_id"] <= 0):
+            return False
+        try:
+            connection = self.api.connection(connection_id)
+        except ConnectionUnavailable:
+            return False
+        if (connection.get("id") != connection_id or connection.get("is_enabled") is not True
+                or connection.get("user", {}).get("id") != self.owner
+                or connection.get("user_chat_id") != self.owner):
+            return False
+        media = msg[kind]
+        item = {
+            "id": msg["message_id"], "type": "message", "caption": msg.get("caption", ""),
+            "file_id": media.get("file_id"),
+            "media_type": {"voice": "voice_message", "video_note": "video_message"}.get(kind, "video_file"),
+            "self_destruct_period_seconds": msg.get("self_destruct_period_seconds", 0),
+        }
+        return self._deliver(item, kind, msg.get("reply_to_message", {}).get("message_id"))
+
+    def replay(self, path: Path, limit: int | None = None) -> int:
+        """Replay only exported videos and voice notes, never text commands."""
+        path = path.resolve(strict=True)
+        chat = load_chat(path)
+        if type(chat.get("id")) is not int or chat["id"] != self.friend:
+            raise SetupError("The export does not match the selected friend.")
+        participants = {f"user{self.owner}", f"user{self.friend}"}
+        selected = []
+        if chat.get("has_protected_content"):
+            return 0
+        protected = False
+        for item in chat["messages"]:
+            if item["type"] == "service":
+                if item.get("action") == "no_forwards_toggle":
+                    protected = item.get("new_value") is not False
+                continue
+            kind = export_media_kind(item)
+            if protected or item.get("has_protected_content"):
+                continue
+            if not kind and not self_destruct_notice(item):
+                continue
+            if (item.get("from_id") not in participants or type(item.get("id")) is not int
+                    or item["id"] <= 0):
+                raise SetupError("Cannot verify a media record in this export.")
+            if not self_destruct_notice(item):
+                _caption(item, self.owner)  # Validate before posting any part of the batch.
+            selected.append((item, kind))
+        sent = 0
+        for item, kind in sorted(selected, key=lambda pair: pair[0]["id"]):
+            if limit is not None and sent >= limit:
+                break
+            sent += self._deliver(item, kind, item.get("reply_to_message_id"), path.parent)
+        return sent
+
+    def incomplete(self) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM media WHERE (bot,owner,friend)=(?,?,?) AND done=0",
+            self.scope,
+        ).fetchone()[0]

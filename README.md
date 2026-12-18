@@ -1,58 +1,103 @@
 # T-3PO
 
-A private English mirror of one Telegram conversation. Read your friend's Ukrainian messages in English, then reply in English to the same message in the original chat. She keeps using Telegram as usual.
+A private Telegram mirror for one conversation. This version handles **videos, round video messages and voice notes**. It can listen for new media or replay media from a Telegram Desktop export. The offline export checker remains available separately.
 
-**Current stage · Offline export inspection.** The local checker is ready to run and has been tested with made-up messages. No bot is connected. Nothing has been imported, translated or sent.
+The bot posts the original playable media to your private T-3PO chat first. It listens for speech locally. When it recognizes Ukrainian, it replies to that media with the English translation. Silent clips and clips in other languages stay in the mirror without an audio translation. Videos sent as documents stay documents. Original captions are preserved. Caption translation, ordinary text and photo mirroring, and sending your messages to your friend are future work.
 
-## What you can do now
+**The only posting destination is the paired owner's private bot chat.** The bot does not send through your business account. It never needs account login codes or your Telegram session. Nothing starts automatically.
 
-1. **Discuss the scope with your friend.** Ask whether she is comfortable with translating the old conversation as well as new messages, pictures and voice notes. Describe where the copies will live. Before using a translation service, agree on that provider, what it receives and how either person can stop. We can work with fictional messages while you decide.
-2. **Prepare a local copy when ready.** In [Telegram Desktop](https://desktop.telegram.org/), open just her chat. Choose **⋮ → Export chat history**, select **Machine-readable JSON**, the full available date range, photos and voice messages. Choose a size limit that includes the files you want. Keep the whole folder together, including `result.json` and the media subfolders. Save it somewhere private outside this repository. [Telegram's export instructions](https://telegram.org/blog/export-and-more) and [file layout](https://core.telegram.org/import-export) explain the format.
-3. **Optionally reserve a bot name.** Open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a display name and an available username ending in `bot`. Keep the token in a password manager. Leave the bot disconnected from your Telegram account. We'll start the private bot chat when pairing is ready.
+## Try it locally
 
-**What to share here** — “The export is ready” is enough. Keep the token, login codes, API keys and conversation files private. No paid API key or hosting is needed for the offline work.
+These commands use Bash from the repository root. On the development computer the virtual environment and models are already installed. For another machine, follow [Install the media runtime](#install-the-media-runtime).
 
-## Check an export locally
+Try a short recording you have permission to process. This command prints the translation in your terminal and never contacts Telegram.
 
-With Python 3.10 or later installed, run this command from the project directory with the path to your own `result.json`.
+```sh
+.venv/bin/python -B -m t3po preview "/path/to/recording.ogg"
+```
+
+MP4, Ogg/Opus voice notes and common embedded audio tracks are supported. T-3PO checks separate spans of speech so a clip can begin in English and switch to Ukrainian. Very short phrases, noise and rapid language changes can cause missed speech or errors. Check the original audio for anything important.
+
+## Prepare a single chat export
+
+1. Agree with your friend on mirroring and translating past and new media. Explain that copies and English replies will remain in your private bot chat. Account for anyone else recorded. Review [Telegram's content terms](https://telegram.org/tos/content-licensing) and [bot terms](https://telegram.org/tos/bot-developers) before using real conversations.
+2. In [Telegram Desktop](https://desktop.telegram.org/), open the conversation and choose **⋮ → Export chat history**. Choose machine-readable JSON, the entire date range, **videos, video messages and voice messages**. Include files if videos were sent as documents, and photos for the future full import. Set a suitable size limit.
+3. Keep `result.json` and its media folders together in a private directory outside the repository. Use the export's top-level numeric `id` as the friend ID. Verify the chat name locally first. Keep the export, IDs and credentials private.
 
 ```sh
 python3 -B tools/inspect_export.py "/path/to/result.json"
 ```
 
-Only totals appear in a JSON object. Replies, photos, voice notes and self-destructing messages are overlapping subsets of messages. Service events are counted separately. Unavailable media counts missing or unsafe file references for ordinary messages. If this is higher than expected, check that the media folders stayed beside the JSON and review the export size limit. The checker loads the JSON into memory and reads it locally.
+This read-only checker requires Python 3.10+ and no dependencies. It prints totals, including separate `videos`, `video_notes`, `voice_notes` and `self_destructing` counts. Categories can overlap. Missing or unsafe file references are counted as unavailable. The checker skips file lookups for identified disappearing messages. It never sends a message or runs translation.
 
-For messages with a positive self-destruct timer, the checker skips media lookups and counts the message under `self_destructing`. Once the bot is connected, a photo identified this way will get a private notice in your mirror.
+## Pair your private mirror
 
-> View this self-destructing photo in the original chat.
+Use a dedicated bot with no other polling process or webhook. Create it with [@BotFather](https://t.me/BotFather) using `/newbot`. Keep it **disconnected from Chat Automation** for the initial import. Enter its token only in your local terminal. The following prompt hides the token and keeps it out of shell history.
 
-Videos and voice messages have their own notices. An old item may already have expired. If Telegram omits the message entirely, T-3PO has nothing to detect. The offline checker only prints totals. Live notices, translations and replies still require the bot integration.
+```sh
+read -rs -p "Telegram bot token: " T3PO_BOT_TOKEN
+echo
+export T3PO_BOT_TOKEN
+.venv/bin/python -B -m t3po pair
+```
 
-The checker rejects unsupported or malformed exports with a generic error. Confirm the participants' identities and import readiness separately before beginning the private preview.
+Send the one-time `/start` command printed in your terminal to **your own bot in a private chat** within three minutes. Keep this code secret. Pairing binds the sender of that exact command to this bot in the local database. A plain `/start`, a group message or an unrelated user cannot claim the mirror without the code. Pairing and listening consume updates from the dedicated bot.
 
-## Who does what
+## Choose how to receive media
 
-| Stage | Your part | My part | Ready to advance when… |
-| --- | --- | --- | --- |
-| 1. Offline inspection | Prepare the single-chat export when convenient. | Local checker tested with synthetic exports, including replies, missing files, self-destruct timers and malformed inputs. | The checker reports totals without message content, credentials or network access. |
-| 2. Private preview | Start the bot privately, verify the destination and review the proposed translation cost. | Pair only your account, build a translation preview with synthetic examples, and test the destination restriction. | You recognize the private mirror and approve the translation quality, provider and spending limit. |
-| 3. One-time import | Keep Chat Automation disconnected. Review a small sample in your own bot chat before the full run. | Translate incoming history, preserve your English, rebuild reply links, label dates and handle interruptions. | A replay test reaches only the owner, and restarting skips confirmed posts. You accept the timeline. |
-| 4. Live rehearsal | Use a separate test conversation with a willing participant. | Verify incoming translations, photos, voice notes, reply targets, edits, duplicate prevention and rejected sends. | Test replies land on the intended message. Failed or uncertain sends never retry automatically. |
-| 5. Go live | Select only your friend's chat in Telegram and decide when to enable sending. | Check the connection and permissions, test receive-only mode, and document how to stop or restart the service. | You can read the English mirror and deliberately reply from it. |
+Use the friend ID you verified in the export. The `--consent` flag confirms that you have permission to mirror and locally process the selected content. Use one mode at a time.
 
-## What the import will look like
+```sh
+read -rp "Friend's numeric Telegram ID: " FRIEND_ID
+```
 
-Both sides will appear as new bot posts **in your mirror only**, oldest first, with the original sender and date. The importer will be separate from live delivery. It will have one verified destination and no business connection. An old message from you will be a historical copy, never an instruction to send it again.
+### Exported history
 
-Mute the private bot chat before a large replay if you want to avoid notifications. At [Telegram's recommended pace](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this), 10,000 single-post messages take roughly 2 hours 47 minutes just to post. Media, translation and retries can add time. We will check for new messages since the export before switching to live operation.
+This is a **media-only replay**. If you want all old text, images and media interleaved from the start, wait for the full importer. These commands post new copies into your mirror. Start with a single eligible item and check the destination, media and translation.
 
-## Once live
+```sh
+.venv/bin/python -B -m t3po replay-media "/path/to/result.json" --friend-id "$FRIEND_ID" --consent
+```
 
-For the rehearsal and later the real conversation, use [Secretary Mode](https://core.telegram.org/bots/features#business-bots) in BotFather and **Settings → Chat Automation** in Telegram. Select just the intended chat. The bot needs permission to reply when you enable sending. It does not need deletion, profile management or payment permissions. Disconnect it in Chat Automation to stop account access.
+To post all remaining eligible items after reviewing the sample, run the same command with `--all`. The replay uses silent notifications and original sender/date labels. Mute your bot chat to hide notifications entirely. Only confirmed media parents already in the mirror can be linked as replies.
 
-If Telegram rejects a message under its [24-hour reply rule](https://core.telegram.org/bots/api#businessbotrights), only you see the error. The bot will never save that message for automatic delivery later.
+### New media
 
-> **Message not sent.** It’s been more than 24 hours since her last message. Send it in the original chat or wait for her to message you again.
+Enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) for the dedicated bot in BotFather. In Telegram, go to **Settings → Chat Automation**. Connect the bot and select only the intended conversation. No outgoing reply, delete, payment or profile-management permissions are needed for this receive-only version. Rehearse with a separate consenting test conversation first, using its ID.
+
+```sh
+.venv/bin/python -B -m t3po listen --friend-id "$FRIEND_ID" --consent
+```
+
+The process accepts only matching private business messages on the paired account. It checks the connection before downloading or copying media. Keep the command running to receive new clips. Press Ctrl+C to stop. Disconnect the bot in Telegram to revoke account access. Run `unset T3PO_BOT_TOKEN` when finished. The [24-hour reply window](https://core.telegram.org/bots/api#businessbotrights) affects sending as your account, which this release never does.
+
+## What happens when a clip cannot be translated
+
+- **Disappearing media.** For a recognized self-destructing video, the mirror shows “View this self-destructing video in the original chat.” Voice notes and round videos have corresponding notices. There is no media lookup, translation or permanent copy of the recording. Telegram may omit an event or the information needed to recognize it. Protected messages are skipped.
+- **Telegram limits.** Live mirroring reuses a Telegram file ID. The [cloud Bot API](https://core.telegram.org/bots/api#getfile) limits downloads to 20 MB, so a larger live clip may play in the mirror without translation. Export uploads are capped at 50 MB. Missing, unsafe and oversized exported files get a notice. Local decoding handles up to 16 streams and one hour of audio summed across tracks.
+- **Failed audio processing.** The original stays in the mirror and gets a private error reply. A failed or uncertain Telegram post is never blindly resent. A confirmed rate-limit rejection gets one delayed retry. Inspect your mirror before trying to reconcile interrupted posts.
+- **Privacy and duplicate prevention.** Keep `private/mirror.sqlite3` private and backed up. It stores the pairing, numeric message mappings and completion state, without captions, transcripts, media or the token. Removing it loses the pairing and duplicate protection. The speech models run locally. Telegram still stores the original messages and your new mirror posts. Disconnecting does not remove old copies.
+
+## Install the media runtime
+
+Use Python 3.12 with [uv](https://docs.astral.sh/uv/). The two model downloads need about 1.8 GB. This setup step requires internet access. Runtime speech processing uses the local model files.
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python - <<'PY'
+from huggingface_hub import snapshot_download
+for repo, revision, folder in [
+    ("Systran/faster-whisper-medium", "08e178d48790749d25932bbc082711ddcfdfbc4f", "medium"),
+    ("Sams200/opus-mt-uk-en", "a271c32f00c9a477993818cc0d51df3d3f6f9f4a", "uk-en"),
+]:
+    snapshot_download(repo, revision=revision, local_dir="private/models/" + folder,
+                      allow_patterns=["*.json", "*.spm", "model.bin", "vocabulary.txt"])
+PY
+.venv/bin/python -B -m unittest discover -s tests -v
+```
+
+The optional FFmpeg executable enables generated-media tests. Runtime decoding uses PyAV. The models are [Whisper medium converted by SYSTRAN](https://huggingface.co/Systran/faster-whisper-medium) and [Helsinki-NLP OPUS-MT Ukrainian to English](https://huggingface.co/Helsinki-NLP/opus-mt-uk-en) using the [Sams200 CTranslate2 conversion](https://huggingface.co/Sams200/opus-mt-uk-en) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Set `T3PO_MODEL` to another local multilingual Whisper directory to trade accuracy for speed.
 
 ## Project notes
 

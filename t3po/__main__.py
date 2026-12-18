@@ -1,0 +1,127 @@
+"""Mirror video and voice messages privately, with local Ukrainian speech translation."""
+
+import argparse
+from contextlib import closing
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import sys
+import time
+
+from .mirror import MediaMirror, SetupError, pair, paired_owner
+from .speech import SpeechError, UkrainianEnglish, UkrainianSpeech
+from .telegram import Telegram, TelegramError, TelegramRateLimit
+
+
+PRIVATE = Path(__file__).resolve().parents[1] / "private"
+
+
+def options(argv):
+    parser = argparse.ArgumentParser(prog="python -m t3po", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    preview = commands.add_parser("preview", help="Translate one local clip without contacting Telegram")
+    preview.add_argument("clip", type=Path)
+    commands.add_parser("pair", help="Verify the private destination using a one-time bot command")
+    live = commands.add_parser("listen", help="Receive media from one connected chat until Ctrl+C")
+    history = commands.add_parser("replay-media", help="Post one unprocessed exported clip unless --all is set")
+    history.add_argument("export", type=Path, help="Single-chat result.json")
+    history.add_argument("--all", action="store_true", help="Replay all remaining eligible media")
+    for sub in (live, history):
+        sub.add_argument("--friend-id", required=True, type=int, help="Numeric ID of the selected private chat")
+        sub.add_argument("--consent", action="store_true", help="Confirm permission to mirror and translate this media")
+    return parser.parse_args(argv)
+
+
+def listen(mirror, api):
+    print("Listening for media. Press Ctrl+C to stop.", flush=True)
+    offset = None
+    while True:
+        try:
+            for update in api.updates(offset):
+                mirror.live(update)
+                offset = update["update_id"] + 1
+        except TelegramRateLimit as rejected:
+            time.sleep(rejected.retry_after)
+        except TelegramError:
+            print("Telegram request failed. Check the mirror. Unconfirmed posts will be skipped.",
+                  file=sys.stderr)
+            time.sleep(5)
+
+
+def run(args):
+    model = os.environ.get("T3PO_MODEL", str(PRIVATE / "models" / "medium"))
+    speech = UkrainianSpeech(model, translator=UkrainianEnglish(PRIVATE / "models" / "uk-en"))
+    if args.command == "preview":
+        if not args.clip.is_file() or args.clip.stat().st_size > 50 * 1024 * 1024:
+            raise SetupError("Choose a local media file up to 50 MB.")
+        text = speech.translate(args.clip.read_bytes())
+        print(text or "No Ukrainian speech detected.")
+        return
+    if args.command != "pair" and not args.consent:
+        raise SetupError("Obtain consent to mirror and translate the media before using --consent.")
+    token = os.environ.get("T3PO_BOT_TOKEN")
+    if not token:
+        raise SetupError("Set T3PO_BOT_TOKEN privately before connecting to Telegram.")
+    unpaired = Telegram(token)
+    bot = unpaired.bot_id()
+    PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    database = PRIVATE / "mirror.sqlite3"
+    if database.is_symlink():
+        raise SetupError("A symbolic link cannot be used for the pairing database.")
+    database.touch(mode=0o600, exist_ok=True)
+    if os.name == "posix":
+        database.chmod(0o600)
+    with closing(sqlite3.connect(database)) as db:
+        owner = paired_owner(db, bot)
+        if args.command == "pair":
+            if owner:
+                raise SetupError("This bot is already paired.")
+            challenge = secrets.token_urlsafe(20)
+            print("Send this once in your private chat with the bot within three minutes:", flush=True)
+            print(f"/start {challenge}", flush=True)
+            pair(db, bot, unpaired, challenge)
+            print("Private mirror paired. Chat Automation can stay disconnected during import.")
+            return
+        if not owner:
+            raise SetupError("Run the pair command first.")
+        api = Telegram(token, owner)
+        mirror = MediaMirror(db, bot, args.friend_id, api, speech, interval=1.05)
+        if mirror.incomplete():
+            print("Some earlier deliveries are unconfirmed. Check your private chat. "
+                  "They will not be replayed automatically.", file=sys.stderr)
+        if args.command == "listen":
+            listen(mirror, api)
+        else:
+            count = mirror.replay(args.export, limit=None if args.all else 1)
+            print(f"New media records processed in the private mirror: {count}.")
+
+
+def main(argv=None):
+    args = options(argv)
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        print("Stopped.")
+    except SetupError as error:
+        print(error, file=sys.stderr)
+        return 2
+    except TelegramError:
+        print("Telegram did not confirm the operation. Verify the token, connection and private chat.",
+              file=sys.stderr)
+        return 2
+    except SpeechError:
+        print("Could not translate the clip. Check its format and the local multilingual model.",
+              file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError, sqlite3.Error):
+        print("Check the local export, media files and private database.", file=sys.stderr)
+        return 2
+    except ImportError:
+        print("Install the media dependencies in the project virtual environment.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

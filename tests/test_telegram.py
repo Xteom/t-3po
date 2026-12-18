@@ -1,0 +1,308 @@
+import json
+import traceback
+import unittest
+from unittest.mock import Mock, patch
+
+from t3po.telegram import Telegram, TelegramError, TelegramRateLimit
+
+
+TOKEN = "123:fake_token"
+API = f"https://api.telegram.org/bot{TOKEN}/"
+FILE_API = f"https://api.telegram.org/file/bot{TOKEN}/"
+OWNER = 1234
+SENT = {"chat": {"id": OWNER, "type": "private"}, "message_id": 37}
+
+
+def response(result=None, *, status=200, body=None):
+    reply = Mock(status_code=status, headers={})
+    reply.json.return_value = body if body is not None else {"ok": True, "result": result}
+    return reply
+
+
+class TelegramTests(unittest.TestCase):
+    def setUp(self):
+        self.session = Mock(spec=["post", "get"])
+        self.bot = Telegram(TOKEN, OWNER, session=self.session)
+
+    def check_post(self, method):
+        args, kwargs = self.session.post.call_args
+        self.assertEqual(args, (API + method,))
+        self.assertIs(kwargs["allow_redirects"], False)
+        self.assertTrue(all(0 < t <= 120 for t in kwargs["timeout"]))
+        return kwargs
+
+    def test_default_session_ignores_proxy_and_netrc_settings(self):
+        requests = Mock()
+        with patch.dict("sys.modules", {"requests": requests}):
+            Telegram(TOKEN, OWNER)
+        self.assertIs(requests.Session.return_value.trust_env, False)
+
+    def test_rejects_bad_inputs_before_http(self):
+        calls = [
+            lambda: self.bot.updates(True),
+            lambda: self.bot.connection(None),
+            lambda: self.bot.connection(""),
+            lambda: self.bot.send_text({"chat_id": 2345}),
+            lambda: self.bot.send_media([], "id"),
+            lambda: self.bot.send_media("voice", "id", caption=[]),
+            lambda: self.bot.send_media("video", "id", silent="false"),
+        ]
+        for call in calls:
+            with self.subTest(call=call), self.assertRaises(TelegramError):
+                call()
+        self.session.post.assert_not_called()
+
+    def test_transport_rejects_foreign_destinations_and_unlisted_methods(self):
+        for method, payload in [
+            ("sendMessage", {"chat_id": 444}),
+            ("sendMessage", {"chat_id": OWNER, "business_connection_id": "other"}),
+            ("forwardMessage", {"chat_id": OWNER}),
+            ("../other", {}),
+        ]:
+            with self.subTest(method=method), self.assertRaises(TelegramError):
+                self.bot._post(method, payload)
+        self.session.post.assert_not_called()
+
+    def test_pairing_can_only_identify_bot_and_poll(self):
+        bot = Telegram(TOKEN, session=self.session)
+        self.session.post.return_value = response({"id": 123, "is_bot": True})
+        self.assertEqual(bot.bot_id(), 123)
+        self.check_post("getMe")
+        self.session.post.return_value = response([])
+        self.assertEqual(bot.updates(None), [])
+        self.assertEqual(self.check_post("getUpdates")["json"], {
+            "timeout": 25,
+            "allowed_updates": ["message", "business_message", "business_connection"],
+        })
+        for method, args in [(bot.send_text, ("test",)), (bot.send_media, ("voice", "id")),
+                             (bot.download, ("id",)), (bot.connection, ("connection",))]:
+            with self.subTest(method=method.__name__), self.assertRaises(TelegramError):
+                method(*args)
+        self.assertEqual(self.session.post.call_count, 2)
+        self.session.get.assert_not_called()
+
+    def test_rejects_unsafe_tokens_and_non_user_destinations(self):
+        self.assertEqual(self.bot.owner_id, OWNER)
+        with self.assertRaises(AttributeError):
+            self.bot.owner_id = 444
+        for token in ("", None, "123:secret/path", "123:secret?x", "123:secret#x", "123:a\n"):
+            with self.subTest(token=token), self.assertRaises(TelegramError):
+                Telegram(token, OWNER, session=self.session)
+        for owner in (0, -100123, True, "@target", 2.5):
+            with self.subTest(owner=owner), self.assertRaises(TelegramError):
+                Telegram(TOKEN, owner, session=self.session)
+
+    def test_polls_with_offset_and_longer_read_timeout(self):
+        updates = [{"update_id": 324, "business_message": {}}]
+        self.session.post.return_value = response(updates)
+        self.assertEqual(self.bot.updates(323, timeout=40), updates)
+        request = self.check_post("getUpdates")
+        self.assertEqual(request["json"]["offset"], 323)
+        self.assertEqual(request["json"]["timeout"], 40)
+        self.assertGreater(request["timeout"][1], 40)
+        for timeout in (-1, 86400, True):
+            with self.subTest(timeout=timeout), self.assertRaises(TelegramError):
+                self.bot.updates(None, timeout=timeout)
+        self.assertEqual(self.session.post.call_count, 1)
+
+    def test_looks_up_only_the_requested_connection(self):
+        result = {"id": "requested", "user": {"id": OWNER}, "is_enabled": True}
+        self.session.post.return_value = response(result)
+        self.assertEqual(self.bot.connection("requested"), result)
+        self.assertEqual(self.check_post("getBusinessConnection")["json"],
+                         {"business_connection_id": "requested"})
+        with self.assertRaises(TelegramError):
+            self.bot.connection("other")
+
+    def test_only_permanent_connection_rejections_are_skippable(self):
+        from t3po.telegram import ConnectionUnavailable
+        for code in (400, 403, 404, 500):
+            self.session.post.return_value = response(
+                status=code, body={"ok": False, "error_code": code})
+            with self.assertRaises(TelegramError) as error:
+                self.bot.connection("old")
+            self.assertEqual(isinstance(error.exception, ConnectionUnavailable), code != 500)
+
+    def test_rejects_unexpected_response_shapes(self):
+        for method, args, result in [
+            (self.bot.bot_id, (), {"id": 123, "is_bot": False}),
+            (self.bot.bot_id, (), {"id": True, "is_bot": True}),
+            (self.bot.bot_id, (), []),
+            (self.bot.connection, ("id",), None),
+            (self.bot.updates, (None,), {}),
+            (self.bot.updates, (None,), [1]),
+            (self.bot.updates, (None,), [{"update_id": True}]),
+        ]:
+            self.session.post.return_value = response(result)
+            with self.subTest(result=result), self.assertRaises(TelegramError):
+                method(*args)
+
+    def test_transport_errors_do_not_disclose_content_or_retry(self):
+        message = "private-data"
+        self.session.post.side_effect = OSError(API + "sendMessage?text=" + message)
+        try:
+            self.bot.send_text(message)
+        except TelegramError:
+            failure = traceback.format_exc()
+            self.assertNotIn(TOKEN, failure)
+            self.assertNotIn(message, failure)
+        else:
+            self.fail("Uncertain send accepted")
+        self.session.post.assert_called_once()
+
+    def test_only_explicit_telegram_throttling_supplies_retry_delay(self):
+        body = {"ok": False, "error_code": 429, "description": TOKEN,
+                "parameters": {"retry_after": 8}}
+        self.session.post.return_value = response(status=429, body=body)
+        with self.assertRaises(TelegramRateLimit) as failure:
+            self.bot.send_text("test")
+        self.assertEqual(failure.exception.retry_after, 8)
+        self.assertNotIn(TOKEN, str(failure.exception))
+        self.session.post.assert_called_once()
+        for status, data in [
+            (500, body), (429, {**body, "ok": True}), (429, {**body, "error_code": 400}),
+            (429, {**body, "parameters": None}),
+            (429, {**body, "parameters": {"retry_after": True}}),
+            (429, {**body, "parameters": {"retry_after": 0}}),
+            (302, {"ok": True, "result": SENT}), (200, {"ok": False, "description": TOKEN}),
+            (200, {"ok": 1, "result": SENT}), (200, {"ok": True}), (200, []),
+        ]:
+            self.session.post.return_value = response(status=status, body=data)
+            with self.subTest(status=status, data=data), self.assertRaises(TelegramError) as error:
+                self.bot.send_text("test")
+            self.assertNotIsInstance(error.exception, TelegramRateLimit)
+            self.assertNotIn(TOKEN, str(error.exception))
+        self.session.post.return_value.json.side_effect = ValueError(TOKEN)
+        with self.assertRaises(TelegramError) as error:
+            self.bot.bot_id()
+        self.assertNotIn(TOKEN, str(error.exception))
+
+    def test_text_is_plain_private_and_without_previews(self):
+        self.session.post.return_value = response(SENT)
+        text = "/start <b>https://example.org</b>"
+        self.assertEqual(self.bot.send_text(text, reply_to=21, silent=True), 37)
+        self.assertEqual(self.check_post("sendMessage")["json"], {
+            "chat_id": OWNER, "text": text, "disable_notification": True,
+            "link_preview_options": {"is_disabled": True},
+            "reply_parameters": {"message_id": 21},
+        })
+
+    def test_refuses_unverified_send_results(self):
+        for result in [
+            None, {}, {**SENT, "chat": None}, {**SENT, "message_id": 0},
+            {**SENT, "message_id": True}, {**SENT, "business_connection_id": "unexpected"},
+            {**SENT, "chat": {"id": OWNER, "type": "group"}},
+            {**SENT, "chat": {"id": 999, "type": "private"}},
+        ]:
+            self.session.post.return_value = response(result)
+            with self.subTest(result=result), self.assertRaises(TelegramError):
+                self.bot.send_text("test")
+
+    def test_rejects_invalid_or_cross_chat_replies_before_sending(self):
+        for value in (True, 0, -1, "1", {"message_id": 1, "chat_id": 987}):
+            with self.subTest(value=value), self.assertRaises(TelegramError):
+                self.bot.send_text("test", reply_to=value)
+        self.session.post.assert_not_called()
+
+    def test_sends_file_ids_or_named_uploads_only_to_owner(self):
+        self.session.post.return_value = response(SENT)
+        for kind, method, ext in [
+            ("video", "sendVideo", ".mp4"), ("video_note", "sendVideoNote", ".mp4"),
+            ("voice", "sendVoice", ".ogg"), ("document", "sendDocument", ".bin"),
+        ]:
+            with self.subTest(kind=kind):
+                self.assertEqual(self.bot.send_media(kind, "id_123-A", caption="abc"), 37)
+                expected = {"chat_id": OWNER, "disable_notification": False}
+                if kind != "video_note":
+                    expected["caption"] = "abc"
+                self.assertEqual(self.check_post(method)["json"], {**expected, kind: "id_123-A"})
+                self.assertEqual(self.bot.send_media(kind, b"bytes", caption="abc",
+                                                     silent=True, reply_to=21), 37)
+                request = self.check_post(method)
+                self.assertEqual(request["data"], {
+                    **expected, "disable_notification": "true",
+                    "reply_parameters": json.dumps({"message_id": 21, "allow_sending_without_reply": True}),
+                })
+                self.assertEqual(list(request["files"]), [kind])
+                filename, data, mime = request["files"][kind]
+                self.assertTrue(filename.endswith(ext))
+                self.assertEqual(data, b"bytes")
+                self.assertTrue(mime)
+
+    def test_never_passes_urls_paths_or_unknown_types(self):
+        for source in ["https://example.com/file", "file:///tmp/file", "attach://video",
+                       "../escape", "private.ogg", "", None, {}]:
+            with self.subTest(source=source):
+                with self.assertRaises(TelegramError):
+                    self.bot.send_media("voice", source)
+                with self.assertRaises(TelegramError):
+                    self.bot.download(source)
+        with self.assertRaises(TelegramError):
+            self.bot.send_media("forwardMessage", "id")
+        self.session.post.assert_not_called()
+        self.session.get.assert_not_called()
+
+    def test_downloads_only_streamed_telegram_files(self):
+        self.session.post.return_value = response({"file_path": "voice/file_12.oga", "file_size": 4})
+        stream = self.session.get.return_value = response()
+        stream.iter_content.return_value = [b"ab", b"", b"cd"]
+        self.assertEqual(self.bot.download("file_12"), b"abcd")
+        self.assertEqual(self.check_post("getFile")["json"], {"file_id": "file_12"})
+        args, kwargs = self.session.get.call_args
+        self.assertEqual(args, (FILE_API + "voice/file_12.oga",))
+        self.assertIs(kwargs["stream"], True)
+        self.assertIs(kwargs["allow_redirects"], False)
+        self.assertTrue(all(0 < t <= 120 for t in kwargs["timeout"]))
+        stream.close.assert_called_once()
+
+    def test_does_not_pass_truncated_media_on_to_translation(self):
+        self.session.post.return_value = response({"file_path": "voice.oga", "file_size": 5})
+        stream = self.session.get.return_value = response()
+        stream.iter_content.return_value = [b"ab"]
+        with self.assertRaises(TelegramError):
+            self.bot.download("id")
+        stream.close.assert_called_once()
+
+    def test_rejects_missing_or_unsafe_paths_before_download(self):
+        for path in [None, "", 77, "//host", "/absolute", "a/../b", "a/./b", "a//b",
+                     "a\\b", "a/%2e%2e", "a?token", "a#b", "https://other/file"]:
+            self.session.post.return_value = response({"file_path": path})
+            with self.subTest(path=path), self.assertRaises(TelegramError):
+                self.bot.download("id")
+        for size in (-1, True, "5", 20 * 1024 * 1024 + 1):
+            self.session.post.return_value = response({"file_path": "video.mp4", "file_size": size})
+            with self.subTest(size=size), self.assertRaises(TelegramError):
+                self.bot.download("id")
+        self.session.get.assert_not_called()
+
+    def test_never_buffers_more_than_twenty_megabytes_even_without_metadata(self):
+        self.session.post.return_value = response({"file_path": "video.mp4"})
+        stream = self.session.get.return_value = response()
+        chunk = b"x" * 65536
+
+        def chunks():
+            for _ in range(320):
+                yield chunk
+            yield b"x"
+            self.fail("Read beyond the cap")
+
+        stream.iter_content.return_value = chunks()
+        with self.assertRaises(TelegramError):
+            self.bot.download("id")
+        stream.close.assert_called_once()
+
+    def test_download_rejects_redirects_oversize_headers_and_failed_streams(self):
+        self.session.post.return_value = response({"file_path": "file.ogg"})
+        for status, headers in [(302, {}), (500, {}), (200, {"Content-Length": "99999999"})]:
+            stream = self.session.get.return_value = response(status=status)
+            stream.headers = headers
+            with self.subTest(status=status), self.assertRaises(TelegramError):
+                self.bot.download("id")
+            stream.iter_content.assert_not_called()
+            stream.close.assert_called_once()
+        stream = self.session.get.return_value = response()
+        stream.iter_content.side_effect = OSError(TOKEN)
+        with self.assertRaises(TelegramError) as error:
+            self.bot.download("id")
+        self.assertNotIn(TOKEN, str(error.exception))
+        stream.close.assert_called_once()

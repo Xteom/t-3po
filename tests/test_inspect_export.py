@@ -53,8 +53,29 @@ class ExportCheck(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {
             "messages": 4, "service_events": 1, "replies": 1,
             "photos": 1, "voice_notes": 1, "unavailable_media": 1,
-            "self_destructing": 0,
+            "self_destructing": 0, "videos": 0, "video_notes": 0,
         })
+
+    def test_video_files_and_round_notes_use_their_own_totals(self):
+        (self.root / "clip.mp4").touch()
+        result = self.inspect({
+            "type": "personal_chat", "id": 78,
+            "messages": [
+                {"type": "message", "media_type": "video_file", "file": "clip.mp4"},
+                {"type": "message", "media_type": "video_message"},
+                {"type": "message", "media_type": "video_message",
+                 "self_destruct_period_seconds": 12},
+                {"type": "message", "mime_type": "video/webm", "file": "no.webm"},
+                {"type": "message", "media_type": "animation", "mime_type": "video/mp4",
+                 "file": "clip.mp4"},
+            ],
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        counts = json.loads(result.stdout)
+        self.assertEqual(counts["videos"], 2)
+        self.assertEqual(counts["video_notes"], 2)
+        self.assertEqual(counts["unavailable_media"], 2)
+        self.assertEqual(counts["self_destructing"], 1)
 
     def test_rejects_other_exports_and_malformed_records(self):
         for data in ({"chats": {"list": []}}, {"type": "bot_chat", "messages": []},
@@ -146,7 +167,7 @@ class ExportCheck(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {
             "messages": 7, "service_events": 1, "replies": 1,
             "photos": 3, "voice_notes": 2, "unavailable_media": 2,
-            "self_destructing": 5,
+            "self_destructing": 5, "videos": 1, "video_notes": 0,
         })
 
     def test_self_destructing_media_bypasses_file_checks(self):

@@ -22,7 +22,11 @@ python3 -B tools/inspect_export.py "/path/to/result.json"
 
 Only totals appear in a JSON object. Replies, photos, voice notes and self-destructing messages are overlapping subsets of messages. Service events are counted separately. Unavailable media counts missing or unsafe file references for ordinary messages. If this is higher than expected, check that the media folders stayed beside the JSON and review the export size limit. The checker loads the JSON into memory and reads it locally.
 
-For messages with a positive self-destruct timer, the checker skips media lookups and counts the message under `self_destructing`. The checked-in helper chooses a fixed notice directing the owner to the original chat for that content. Displaying those notices in the mirror, translating messages and sending replies depend on the later bot integration.
+For messages with a positive self-destruct timer, the checker skips media lookups and counts the message under `self_destructing`. Once the bot is connected, a photo identified this way will get a private notice in your mirror.
+
+> View this self-destructing photo in the original chat.
+
+Videos and voice messages have their own notices. An old item may already have expired. If Telegram omits the message entirely, T-3PO has nothing to detect. The offline checker only prints totals. Live notices, translations and replies still require the bot integration.
 
 The checker rejects unsupported or malformed exports with a generic error. Confirm the participants' identities and import readiness separately before beginning the private preview.
 

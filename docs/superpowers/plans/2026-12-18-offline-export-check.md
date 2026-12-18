@@ -19,167 +19,35 @@
 
 ## Task 1 · Inspect one personal chat
 
-**Files**
+The [setup guide](../../../README.md) contains the owner instructions. The executable [tests](../../../tests/test_inspect_export.py) and [checker](../../../tools/inspect_export.py) replace the draft code samples from the original plan.
 
-- Create `tests/test_inspect_export.py` for synthetic exports and command-line checks.
-- Create `tools/inspect_export.py` for the standalone command.
-- Update `README.md` with the tested command and the meaning of the totals.
+### Acceptance criteria
 
-**Interface** — `python3 -B tools/inspect_export.py /path/to/result.json` prints one JSON object with counts on success. A rejected export returns status 2 and a short private-data-free error on stderr. The counts overlap because a reply can also contain a photo. The command reads the JSON into memory. Readiness for import and the identity of the participants must be verified separately.
+- Accept a single `personal_chat` export. Count regular messages, service events, replies, photos, voice notes, unavailable media references and self-destructing messages. A reply can also be a photo. The counts overlap.
+- Print one JSON object containing only totals. Reject malformed JSON (including nonstandard numeric constants), invalid message timers and unsuitable exports with exit code 2 and a generic error on stderr. The checker reads the JSON into memory and does not verify the participants.
+- Check file availability only for ordinary messages. Treat anchored paths, parent traversal, symbolic links, Windows junctions and external URLs as unavailable. Do not open the media.
+- A positive integer `self_destruct_period_seconds` selects a fixed [private mirror notice](../specs/2026-12-18-telegram-mirror-design.md#disappearing-media). Count the message under `self_destructing` as well as the relevant message, reply and media totals. Skip its file checks entirely. An absent or zero timer indicates an ordinary message. Service events stay separate.
+- Use the photo, video, video message or voice notice when the kind is known. Otherwise use the generic message notice. Never interpolate the caption, filename or sender. The offline command counts these notices without sending or printing them.
 
-- [ ] **Step 1. Write the acceptance tests.** Put this code in `tests/test_inspect_export.py`.
+### Execution checklist
 
-```python
-import json
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-import unittest
+- [x] Write synthetic examples covering the criteria above in `tests/test_inspect_export.py`.
+- [x] Confirm the tests fail before the checker exists.
+- [x] Implement `inspect_export(path)` and `self_destruct_notice(item)` in `tools/inspect_export.py`.
+- [x] Verify the test suite, command help and setup instructions.
+- [x] Review the changes and commit the checker, tests and documentation locally.
 
+### Verification
 
-TOOL = Path(__file__).resolve().parents[1] / "tools" / "inspect_export.py"
+Run these commands from the repository root. The test suite must pass and the help text must describe how to supply the export file. No token or chat data is required.
 
-
-class ExportCheck(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / "archive"
-        self.root.mkdir()
-        self.path = self.root / "result.json"
-
-    def inspect(self, data):
-        self.path.write_text(json.dumps(data), encoding="utf-8")
-        return subprocess.run(
-            [sys.executable, "-B", str(TOOL), str(self.path)],
-            capture_output=True, text=True, check=False,
-        )
-
-    def test_counts_without_content(self):
-        (self.root / "picture.jpg").touch()
-        result = self.inspect({
-            "type": "personal_chat", "id": 987654, "name": "Private name",
-            "messages": [
-                {"type": "message", "id": 1, "text": ["Привіт", {"type": "bold", "text": "!"}]},
-                {"type": "message", "id": 2, "text": "Hi", "reply_to_message_id": 1},
-                {"type": "message", "id": 3, "photo": "picture.jpg"},
-                {"type": "message", "id": 4, "media_type": "voice_message", "file": "absent.ogg"},
-                {"type": "service", "id": 5},
-            ],
-        })
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(json.loads(result.stdout), {
-            "messages": 4, "service_events": 1, "replies": 1,
-            "photos": 1, "voice_notes": 1, "unavailable_media": 1,
-        })
-
-    def test_rejects_other_exports_and_malformed_records(self):
-        for data in ({"chats": {"list": []}}, {"type": "bot_chat", "messages": []},
-                     {"type": "personal_chat", "messages": ["private text"]}):
-            with self.subTest(data=data):
-                result = self.inspect(data)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr, "Expected one Telegram Desktop personal chat in JSON.\n")
-
-    def test_external_paths_never_count_as_available(self):
-        other = self.root.parent / "outside.jpg"
-        other.touch()
-        (self.root / "link").symlink_to(other)
-        paths = ["../outside.jpg", str(other), "link", "https://example.org/pic", ""]
-        result = self.inspect({
-            "type": "personal_chat", "id": 123,
-            "messages": [{"type": "message", "id": i, "photo": path}
-                         for i, path in enumerate(paths, 1)],
-        })
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["unavailable_media"], len(paths))
+```sh
+python3 -B -m unittest discover -s tests -v
+python3 -B tools/inspect_export.py --help
+git diff --check
 ```
 
-- [ ] **Step 2. Run the tests before implementing.** Run `python3 -B -m unittest discover -s tests -v`. Confirm that the command does not yet exist and the expected summary is absent.
-
-- [ ] **Step 3. Implement the checker.** Put this code in `tools/inspect_export.py`.
-
-```python
-"""Summarize one Telegram Desktop export without transmitting its contents."""
-
-import argparse
-import json
-from pathlib import Path
-import sys
-
-
-def available(root: Path, name: object) -> bool:
-    if not isinstance(name, str) or not name or "://" in name or "\0" in name:
-        return False
-    relative = Path(name)
-    if relative.is_absolute() or ".." in relative.parts:
-        return False
-    current = root
-    try:
-        for part in relative.parts:
-            current = current / part
-            if current.is_symlink():
-                return False
-        return current.is_file()
-    except OSError:
-        return False
-
-
-def inspect_export(path: Path) -> dict[str, int]:
-    path = path.resolve(strict=True)
-    with path.open(encoding="utf-8-sig") as stream:
-        chat = json.load(stream)
-    if (not isinstance(chat, dict) or chat.get("type") != "personal_chat"
-            or not isinstance(chat.get("messages"), list) or "chats" in chat):
-        raise ValueError
-    counts = dict(messages=0, service_events=0, replies=0, photos=0,
-                  voice_notes=0, unavailable_media=0)
-    for item in chat["messages"]:
-        if not isinstance(item, dict) or item.get("type") not in ("message", "service"):
-            raise ValueError
-        if item["type"] == "service":
-            counts["service_events"] += 1
-            continue
-        counts["messages"] += 1
-        counts["replies"] += "reply_to_message_id" in item
-        voice = item.get("media_type") == "voice_message"
-        counts["voice_notes"] += voice
-        counts["photos"] += "photo" in item
-        for key in ("photo", "file"):
-            if key in item or (key == "file" and voice):
-                counts["unavailable_media"] += not available(path.parent, item.get(key))
-    return counts
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("export", type=Path, help="Path to a single chat's result.json")
-    args = parser.parse_args()
-    try:
-        summary = inspect_export(args.export)
-    except (OSError, RuntimeError, ValueError):
-        print("Expected one Telegram Desktop personal chat in JSON.", file=sys.stderr)
-        return 2
-    print(json.dumps(summary, sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-```
-
-- [ ] **Step 4. Verify and document.** Run `python3 -B -m unittest discover -s tests -v` and confirm all three cases pass. Check `python3 -B tools/inspect_export.py --help`. Add the following to the setup guide.
-
-```markdown
-## Check an export locally
-
-From the project directory, run `python3 -B tools/inspect_export.py "/path/to/result.json"` with your actual file path. Only totals appear. Replies, photos and voice notes are subsets of messages. Unavailable media counts missing or unsafe file references. If this is higher than expected, check that the media folders stayed beside the JSON and review the export size limit. This check does not upload anything.
-```
-
-- [ ] **Step 5. Commit only the tool, tests and guide.** Run `git add -- tools/inspect_export.py tests/test_inspect_export.py README.md`, then `git diff --cached --check` and `git diff --cached --stat`. Confirm no private files are staged before running `git commit -m "Check Telegram export coverage offline"`.
+**Verified on Linux with Python 3.10.12.** All 18 synthetic tests passed. A system call trace on two fictional exports confirmed the checker skipped disappearing media, made no network connections and left the archives unchanged. The Windows junction test used simulated file metadata. A real Telegram chat and native Windows have not been tested.
 
 ## Handoff to private preview
 

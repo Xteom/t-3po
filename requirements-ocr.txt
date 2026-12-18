@@ -1,0 +1,3 @@
+# Optional offline photo reader. Install pre-built wheels with --only-binary=:all:.
+Pillow==13.0.0
+tesserocr==2.13.0

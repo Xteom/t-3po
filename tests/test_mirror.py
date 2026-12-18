@@ -67,6 +67,13 @@ class MirrorTests(unittest.TestCase):
             with self.subTest(bot=bot, friend=friend), self.assertRaises(SetupError):
                 MediaMirror(self.db, bot, friend, Mock(owner_id=user), self.speech)
 
+    def test_wrong_export_owner_never_persists_a_pairing(self):
+        reject = Mock(side_effect=SetupError("Wrong owner"))
+        with self.assertRaises(SetupError):
+            pair(self.db, 66, self.api, "random", verify_owner=reject)
+        reject.assert_called_once_with(23)
+        self.assertIsNone(paired_owner(self.db, 66))
+
     def test_live_media_goes_first_then_english_as_an_attached_reply(self):
         for index, kind in enumerate(("video", "video_note", "voice", "document"), 1):
             self.api.reset_mock()
@@ -111,7 +118,7 @@ class MirrorTests(unittest.TestCase):
         self.assertIn("self-destructing video message", self.api.send_text.call_args.args[0])
         path = self.archive({"media_type": "voice_message", "text": "secret",
                              "self_destruct_period_seconds": 2, "file": "secret.ogg"})
-        with patch("t3po.mirror.available", side_effect=AssertionError):
+        with patch("t3po.archive.Archive.read", side_effect=AssertionError):
             self.assertEqual(self.mirror.replay(path), 1)
         notice = self.api.send_text.call_args.args[0]
         self.assertIn("self-destructing voice", notice)
@@ -125,7 +132,7 @@ class MirrorTests(unittest.TestCase):
                             {"media_type": "video_file", "file": "clip.mp4"})
         data = json.loads(path.read_text())
         path.write_text(json.dumps({**data, "has_protected_content": True}))
-        with patch("t3po.mirror.available", side_effect=AssertionError):
+        with patch("t3po.archive.Archive.read", side_effect=AssertionError):
             self.assertEqual(self.mirror.replay(path), 0)
         self.api.send_media.assert_not_called()
         self.api.send_text.assert_not_called()
@@ -211,6 +218,12 @@ class MirrorTests(unittest.TestCase):
         path = self.archive(video, {**video, "reply_to_message_id": 1, "reply_to_peer_id": "channel500"})
         self.assertEqual(self.mirror.replay(path), 2)
         self.assertIsNone(self.api.send_media.call_args.kwargs["reply_to"])
+
+    def test_export_manifest_cannot_be_sent_as_a_document(self):
+        path = self.archive({"mime_type": "video/quicktime", "file": "result.json"})
+        self.assertEqual(self.mirror.replay(path), 1)
+        self.api.send_media.assert_not_called()
+        self.assertIn("unavailable", self.api.send_text.call_args.args[0])
 
     def test_ambiguous_media_failure_never_auto_retries(self):
         self.api.send_media.side_effect = TelegramError("network")

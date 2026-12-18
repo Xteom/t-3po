@@ -1,1 +1,1 @@
-"""Private Telegram media mirror."""
+"""Private Telegram history and media mirror with local Ukrainian translation."""

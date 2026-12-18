@@ -1,7 +1,6 @@
-"""Preview a Telegram chat offline or mirror video and voice messages privately."""
+"""Check one Telegram export offline and import it into your private bot chat."""
 
 import argparse
-from contextlib import closing
 import os
 from pathlib import Path
 import secrets
@@ -9,13 +8,17 @@ import sqlite3
 import sys
 import time
 
-from .history import PreviewError, preview_chat
+from .archive import Archive
+from .history import PreviewError, preview_chat, timeline
+from .importer import summary
 from .mirror import MediaMirror, SetupError, pair, paired_owner
 from .speech import SpeechError, UkrainianEnglish, UkrainianSpeech
-from .telegram import Telegram, TelegramError, TelegramRateLimit
+from .state import database
+from .telegram import Telegram, TelegramError, TelegramRateLimit, TelegramRejected
 
 
-PRIVATE = Path(__file__).resolve().parents[1] / "private"
+MODELS = Path(__file__).resolve().parents[1] / "private" / "models"
+PRIVATE = Path.home() / ".local" / "share" / "t-3po"
 
 
 class PrivateParser(argparse.ArgumentParser):
@@ -33,8 +36,12 @@ def options(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", help="Translate one local clip without contacting Telegram")
     preview.add_argument("clip", type=Path)
+    check = commands.add_parser("check", help="Check export coverage offline without showing messages")
+    setup = commands.add_parser("setup", help="Preview, pair and confirm a private history import")
     sample = commands.add_parser("preview-chat", help="Preview a short chat sample offline in this terminal")
-    sample.add_argument("export", type=Path, help="Single-chat result.json")
+    for sub in (check, setup, sample):
+        sub.add_argument("export", type=Path, nargs="?", default=PRIVATE / "import" / "history.zip",
+                         help="Optional single-chat ZIP or result.json in place of the private archive")
     sample.add_argument("--consent", action="store_true", help="Confirm permission to translate past messages locally")
     sample.add_argument("--start", type=int, default=1, help="First eligible message number (default 1)")
     sample.add_argument("--limit", type=int, default=5, help="Number to preview, from 1 to 20 (default 5)")
@@ -66,14 +73,25 @@ def listen(mirror, api):
 
 
 def run(args):
+    if args.command == "check":
+        with Archive(args.export) as source:
+            print(summary(source, timeline(source.chat)))
+        return
+    if args.command not in ("check", "preview", "preview-chat"):
+        if (MODELS.parent / "mirror.sqlite3").exists() and not (PRIVATE / "mirror.sqlite3").exists():
+            raise SetupError("Move the existing pairing database to the private data directory first. See README.")
+    if args.command == "setup":
+        from .setup import run_setup
+        run_setup(args.export, MODELS, PRIVATE)
+        return
     if args.command == "preview-chat":
         if not args.consent:
             raise SetupError("Obtain permission to translate this history before using --consent.")
-        translate = UkrainianEnglish(PRIVATE / "models" / "uk-en")
+        translate = UkrainianEnglish(MODELS / "uk-en")
         print(preview_chat(args.export, translate, args.start, args.limit))
         return
-    model = os.environ.get("T3PO_MODEL", str(PRIVATE / "models" / "medium"))
-    speech = UkrainianSpeech(model, translator=UkrainianEnglish(PRIVATE / "models" / "uk-en"))
+    model = os.environ.get("T3PO_MODEL", str(MODELS / "medium"))
+    speech = UkrainianSpeech(model, translator=UkrainianEnglish(MODELS / "uk-en"))
     if args.command == "preview":
         if not args.clip.is_file() or args.clip.stat().st_size > 50 * 1024 * 1024:
             raise SetupError("Choose a local media file up to 50 MB.")
@@ -87,14 +105,7 @@ def run(args):
         raise SetupError("Set T3PO_BOT_TOKEN privately before connecting to Telegram.")
     unpaired = Telegram(token)
     bot = unpaired.bot_id()
-    PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    database = PRIVATE / "mirror.sqlite3"
-    if database.is_symlink():
-        raise SetupError("A symbolic link cannot be used for the pairing database.")
-    database.touch(mode=0o600, exist_ok=True)
-    if os.name == "posix":
-        database.chmod(0o600)
-    with closing(sqlite3.connect(database)) as db:
+    with database(PRIVATE) as db:
         owner = paired_owner(db, bot)
         if args.command == "pair":
             if owner:
@@ -123,10 +134,17 @@ def main(argv=None):
     args = options(argv)
     try:
         run(args)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print("Stopped.")
+        return 0 if args.command == "listen" else 130
     except (SetupError, PreviewError) as error:
         print(error, file=sys.stderr)
+        return 2
+    except TelegramRateLimit as limit:
+        print(f"Telegram asked to wait {limit.retry_after} seconds. Resume after that delay.", file=sys.stderr)
+        return 2
+    except TelegramRejected as error:
+        print(f"Telegram rejected the post (HTTP {error.code}). Check the bot and resume.", file=sys.stderr)
         return 2
     except TelegramError:
         print("Telegram did not confirm the operation. Verify the token, connection and private chat.",

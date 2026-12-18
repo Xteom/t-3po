@@ -3,7 +3,7 @@ import traceback
 import unittest
 from unittest.mock import Mock, patch
 
-from t3po.telegram import Telegram, TelegramError, TelegramRateLimit
+from t3po.telegram import Telegram, TelegramError, TelegramRateLimit, TelegramRejected
 
 
 TOKEN = "123:fake_token"
@@ -37,12 +37,18 @@ class TelegramTests(unittest.TestCase):
             Telegram(TOKEN, OWNER)
         self.assertIs(requests.Session.return_value.trust_env, False)
 
+    def test_supplied_http_session_also_ignores_environment_credentials(self):
+        session = Mock(trust_env=True)
+        Telegram(TOKEN, OWNER, session=session)
+        self.assertIs(session.trust_env, False)
+
     def test_rejects_bad_inputs_before_http(self):
         calls = [
             lambda: self.bot.updates(True),
             lambda: self.bot.connection(None),
             lambda: self.bot.connection(""),
             lambda: self.bot.send_text({"chat_id": 2345}),
+            lambda: self.bot.send_text("text", reply_to=2, allow_sending_without_reply=1),
             lambda: self.bot.send_media([], "id"),
             lambda: self.bot.send_media("voice", "id", caption=[]),
             lambda: self.bot.send_media("video", "id", silent="false"),
@@ -56,11 +62,15 @@ class TelegramTests(unittest.TestCase):
         for method, payload in [
             ("sendMessage", {"chat_id": 444}),
             ("sendMessage", {"chat_id": OWNER, "business_connection_id": "other"}),
+            ("sendPhoto", {"ephemeral_message_parameters": {"receiver_user_id": 444}}),
             ("forwardMessage", {"chat_id": OWNER}),
             ("../other", {}),
         ]:
             with self.subTest(method=method), self.assertRaises(TelegramError):
                 self.bot._post(method, payload)
+        for field in ("chat_id", "business_connection_id"):
+            with self.subTest(field=field), self.assertRaises(TelegramError):
+                self.bot._post("sendPhoto", {}, files={field: (None, "444")})
         self.session.post.assert_not_called()
 
     def test_pairing_can_only_identify_bot_and_poll(self):
@@ -177,6 +187,40 @@ class TelegramTests(unittest.TestCase):
             self.bot.bot_id()
         self.assertNotIn(TOKEN, str(error.exception))
 
+    def test_confirmed_send_rejection_exposes_only_numeric_code(self):
+        for status in (400, 401, 403, 404, 413):
+            self.session.post.return_value = response(
+                status=status, body={"ok": False, "error_code": status, "description": TOKEN})
+            with self.subTest(status=status):
+                with self.assertRaises(TelegramRejected) as failure:
+                    self.bot.send_media("photo", b"private", silent=True)
+                self.assertEqual(vars(failure.exception), {"code": status})
+                self.assertNotIn(TOKEN, repr(failure.exception))
+        self.assertEqual(self.session.post.call_count, 5)
+
+    def test_malformed_errors_redirects_and_transient_failures_stay_unconfirmed(self):
+        rejected = {"ok": False, "error_code": 400}
+        for status, body in [
+            (400, {}), (400, {**rejected, "ok": 0}), (400, {**rejected, "error_code": 400.0}),
+            (400, {**rejected, "description": {}}), (400, {**rejected, "result": SENT}),
+            (400, {**rejected, "parameters": {"retry_after": 2}}),
+            (403, rejected), (307, {"ok": True, "result": SENT}),
+            (200, {"ok": True, "result": SENT, "error_code": 400}),
+            (200, {"ok": True, "result": SENT, "parameters": {"retry_after": 8}}),
+            (408, {"ok": False, "error_code": 408}), (500, {"ok": False, "error_code": 500}),
+            (429, {"ok": False, "error_code": 429, "parameters": {"retry_after": 2},
+                   "result": SENT}),
+        ]:
+            self.session.post.return_value = response(status=status, body=body)
+            with self.subTest(status=status, body=body):
+                with self.assertRaises(TelegramError) as failure:
+                    self.bot.send_text("test")
+                self.assertIs(type(failure.exception), TelegramError)
+        self.session.post.return_value = response(status=400, body=rejected)
+        with self.assertRaises(TelegramError) as failure:
+            self.bot.bot_id()
+        self.assertIs(type(failure.exception), TelegramError)
+
     def test_text_is_plain_private_and_without_previews(self):
         self.session.post.return_value = response(SENT)
         text = "/start <b>https://example.org</b>"
@@ -186,6 +230,18 @@ class TelegramTests(unittest.TestCase):
             "link_preview_options": {"is_disabled": True},
             "reply_parameters": {"message_id": 21},
         })
+
+    def test_history_text_can_survive_a_deleted_parent_without_resending(self):
+        self.session.post.return_value = response(SENT)
+        text = "/start https://example.org"
+        self.assertEqual(self.bot.send_text(
+            text, reply_to=21, silent=True, allow_sending_without_reply=True), 37)
+        self.assertEqual(self.check_post("sendMessage")["json"], {
+            "chat_id": OWNER, "text": text, "disable_notification": True,
+            "link_preview_options": {"is_disabled": True},
+            "reply_parameters": {"message_id": 21, "allow_sending_without_reply": True},
+        })
+        self.session.post.assert_called_once()
 
     def test_refuses_unverified_send_results(self):
         for result in [
@@ -207,13 +263,15 @@ class TelegramTests(unittest.TestCase):
     def test_sends_file_ids_or_named_uploads_only_to_owner(self):
         self.session.post.return_value = response(SENT)
         for kind, method, ext in [
+            ("photo", "sendPhoto", ".jpg"), ("animation", "sendAnimation", ".mp4"),
+            ("sticker", "sendSticker", ".webp"),
             ("video", "sendVideo", ".mp4"), ("video_note", "sendVideoNote", ".mp4"),
             ("voice", "sendVoice", ".ogg"), ("document", "sendDocument", ".bin"),
         ]:
             with self.subTest(kind=kind):
                 self.assertEqual(self.bot.send_media(kind, "id_123-A", caption="abc"), 37)
                 expected = {"chat_id": OWNER, "disable_notification": False}
-                if kind != "video_note":
+                if kind not in ("video_note", "sticker"):
                     expected["caption"] = "abc"
                 self.assertEqual(self.check_post(method)["json"], {**expected, kind: "id_123-A"})
                 self.assertEqual(self.bot.send_media(kind, b"bytes", caption="abc",
@@ -228,6 +286,20 @@ class TelegramTests(unittest.TestCase):
                 self.assertTrue(filename.endswith(ext))
                 self.assertEqual(data, b"bytes")
                 self.assertTrue(mime)
+
+    def test_recognizes_alternate_upload_formats_without_export_filenames(self):
+        self.session.post.return_value = response(SENT)
+        for kind, method, source, name, mime in [
+            ("photo", "sendPhoto", b"\x89PNG\r\n\x1a\n...", "photo.png", "image/png"),
+            ("animation", "sendAnimation", b"GIF89a...", "animation.gif", "image/gif"),
+            ("sticker", "sendSticker", b"\x1f\x8b\x08...", "sticker.tgs", "application/x-tgsticker"),
+            ("sticker", "sendSticker", b"\x1aE\xdf\xa3...", "sticker.webm", "video/webm"),
+        ]:
+            with self.subTest(kind=kind, name=name):
+                self.assertEqual(self.bot.send_media(kind, source, silent=True), 37)
+                request = self.check_post(method)
+                self.assertEqual(request["data"], {"chat_id": OWNER, "disable_notification": "true"})
+                self.assertEqual(request["files"], {kind: (name, source, mime)})
 
     def test_never_passes_urls_paths_or_unknown_types(self):
         for source in ["https://example.com/file", "file:///tmp/file", "attach://video",

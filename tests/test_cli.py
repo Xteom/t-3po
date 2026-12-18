@@ -60,6 +60,34 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [voice])
         self.constructor.assert_not_called()
 
+    def test_default_private_archive_check_has_no_messages_database_or_telegram(self):
+        from zipfile import ZipFile
+        folder = self.root / "import"
+        folder.mkdir()
+        with ZipFile(folder / "history.zip", "w") as archive:
+            archive.writestr("chat/result.json", json.dumps({"type": "personal_chat", "id": 45,
+                "messages": [{"type": "message", "id": 1, "date_unixtime": "1000",
+                              "from_id": "user45", "text": "private words", "photo": "absent.jpg"}]}))
+        self.assertEqual(self.call("check"), 0)
+        self.assertIn("Eligible messages: 1", self.out.getvalue())
+        self.assertIn("Media unavailable: 1", self.out.getvalue())
+        self.assertNotIn("private words", self.out.getvalue())
+        self.assertFalse((self.root / "mirror.sqlite3").exists())
+        self.constructor.assert_not_called()
+        self.assertEqual(self.call("preview-chat", "--consent"), 0)
+        self.assertIn("private words", self.out.getvalue())
+        self.constructor.assert_not_called()
+
+    def test_setup_requires_private_terminal_even_with_environment_token(self):
+        with patch.object(cli.sys.stdin, "isatty", return_value=False):
+            self.assertEqual(self.call("setup"), 2)
+        self.assertIn("private terminal", self.out.getvalue())
+        self.constructor.assert_not_called()
+
+    def test_default_state_and_archive_paths_are_outside_repo(self):
+        self.settings.stop()
+        self.assertFalse(cli.PRIVATE.is_relative_to(Path(cli.__file__).resolve().parents[1]))
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_pairing_database_is_owner_only_in_an_existing_models_folder(self):
         self.root.chmod(0o755)

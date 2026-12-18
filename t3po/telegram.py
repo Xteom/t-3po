@@ -9,16 +9,28 @@ import re
 _API = "https://api.telegram.org"
 _MAX_DOWNLOAD = 20 * 1024 * 1024
 _MEDIA = {
+    "photo": ("sendPhoto", "photo.jpg", "image/jpeg"),
+    "animation": ("sendAnimation", "animation.mp4", "video/mp4"),
+    "sticker": ("sendSticker", "sticker.webp", "image/webp"),
     "video": ("sendVideo", "video.mp4", "video/mp4"),
     "video_note": ("sendVideoNote", "video_note.mp4", "video/mp4"),
     "voice": ("sendVoice", "voice.ogg", "audio/ogg"),
     "document": ("sendDocument", "document.bin", "application/octet-stream"),
 }
 _SEND_METHODS = {"sendMessage", *(entry[0] for entry in _MEDIA.values())}
+_DESTINATION_FIELDS = {"chat_id", "business_connection_id", "ephemeral_message_parameters"}
 
 
 class TelegramError(Exception):
     """An invalid request, rejected operation or unconfirmed outcome."""
+
+
+class TelegramRejected(TelegramError):
+    """Telegram explicitly rejected a send without a retry delay."""
+
+    def __init__(self, code: int):
+        self.code = code
+        super().__init__("Telegram rejected the send.")
 
 
 class ConnectionUnavailable(TelegramError):
@@ -53,7 +65,7 @@ class Telegram:
             import requests
 
             session = requests.Session()
-            session.trust_env = False
+        session.trust_env = False
         self._session = session
         self._token = token
         self._owner_id = owner_id
@@ -66,7 +78,7 @@ class Telegram:
         if self.owner_id is None and method not in ("getMe", "getUpdates"):
             raise TelegramError("Pair the owner first.")
         if method in _SEND_METHODS:
-            if "chat_id" in data or "business_connection_id" in data:
+            if any(key in data or key in (files or {}) for key in _DESTINATION_FIELDS):
                 raise TelegramError("Destination overrides are forbidden.")
             data = {**data, "chat_id": self.owner_id}
         elif method not in ("getMe", "getUpdates", "getFile", "getBusinessConnection"):
@@ -86,16 +98,25 @@ class Telegram:
         except (OSError, ValueError, RecursionError):
             # HTTP exceptions can include the complete URL, including the bot token.
             raise TelegramError("Telegram request failed.") from None
-        if isinstance(body, dict):
-            if response.status_code == 200 and body.get("ok") is True and "result" in body:
-                return body["result"]
-            if (method == "getBusinessConnection" and response.status_code in (400, 403, 404)
-                    and body.get("ok") is False and body.get("error_code") == response.status_code):
+        status = response.status_code
+        if (not isinstance(body, dict) or type(status) is not int
+                or not isinstance(body.get("description", ""), str)):
+            raise TelegramError("Invalid Telegram response.")
+        if (status == 200 and body.get("ok") is True and "result" in body
+                and "error_code" not in body and "parameters" not in body):
+            return body["result"]
+        # A contradictory or malformed rejection must never permit an automatic resend.
+        code = body.get("error_code")
+        params = body.get("parameters", {})
+        if (body.get("ok") is False and "result" not in body
+                and type(code) is int and code == status and isinstance(params, dict)):
+            if code == 429 and _positive(params.get("retry_after")):
+                raise TelegramRateLimit(params["retry_after"])
+            if method == "getBusinessConnection" and code in (400, 403, 404):
                 raise ConnectionUnavailable("Business connection unavailable.")
-            if response.status_code == 429 and body.get("ok") is False and body.get("error_code") == 429:
-                params = body.get("parameters")
-                if isinstance(params, dict) and _positive(params.get("retry_after")):
-                    raise TelegramRateLimit(params["retry_after"])
+            if (method in _SEND_METHODS and code in (400, 401, 403, 404, 413)
+                    and "retry_after" not in params):
+                raise TelegramRejected(code)
         raise TelegramError("Telegram did not confirm the request.")
 
     def bot_id(self) -> int:
@@ -157,16 +178,17 @@ class Telegram:
             raise TelegramError("Incomplete Telegram download.")
         return output.getvalue()
 
-    def _send(self, method, data, reply_to, silent, files=None):
+    def _send(self, method, data, reply_to, silent, *, allow_sending_without_reply, files=None):
         if type(silent) is not bool:
             raise TelegramError("Invalid notification setting.")
+        if type(allow_sending_without_reply) is not bool:
+            raise TelegramError("Invalid reply setting.")
         data["disable_notification"] = silent
         if reply_to is not None:
             if not _positive(reply_to):
                 raise TelegramError("Invalid reply ID.")
             data["reply_parameters"] = {"message_id": reply_to}
-            if method != "sendMessage":
-                # A deleted mirror parent must not suppress an unrelated new clip.
+            if allow_sending_without_reply:
                 data["reply_parameters"]["allow_sending_without_reply"] = True
         result = self._post(method, data, files=files)
         chat = result.get("chat") if isinstance(result, dict) else None
@@ -176,21 +198,33 @@ class Telegram:
             raise TelegramError("Telegram did not confirm delivery to the owner.")
         return result["message_id"]
 
-    def send_text(self, text: str, *, reply_to: int | None = None, silent: bool = False) -> int:
+    def send_text(self, text: str, *, reply_to: int | None = None, silent: bool = False,
+                  allow_sending_without_reply: bool = False) -> int:
         if not isinstance(text, str):
             raise TelegramError("Invalid message text.")
         data = {"text": text, "link_preview_options": {"is_disabled": True}}
-        return self._send("sendMessage", data, reply_to, silent)
+        return self._send("sendMessage", data, reply_to, silent,
+                          allow_sending_without_reply=allow_sending_without_reply)
 
     def send_media(self, kind: str, source: str | bytes, *, caption: str = "",
                    reply_to: int | None = None, silent: bool = False) -> int:
         if not isinstance(kind, str) or kind not in _MEDIA or not isinstance(caption, str):
             raise TelegramError("Unsupported Telegram media type.")
         method, name, mime = _MEDIA[kind]
-        data = {"caption": caption} if caption and kind != "video_note" else {}
+        data = {"caption": caption} if caption and kind not in ("video_note", "sticker") else {}
         files = None
         if isinstance(source, bytes):
+            # Select fixed upload names from the payload, never an archive path.
+            if kind == "photo" and source.startswith(b"\x89PNG\r\n\x1a\n"):
+                name, mime = "photo.png", "image/png"
+            elif kind == "animation" and source.startswith((b"GIF87a", b"GIF89a")):
+                name, mime = "animation.gif", "image/gif"
+            elif kind == "sticker" and source.startswith(b"\x1f\x8b\x08"):
+                name, mime = "sticker.tgs", "application/x-tgsticker"
+            elif kind == "sticker" and source.startswith(b"\x1aE\xdf\xa3"):
+                name, mime = "sticker.webm", "video/webm"
             files = {kind: (name, source, mime)}
         else:
             data[kind] = _file_id(source)
-        return self._send(method, data, reply_to, silent, files)
+        return self._send(method, data, reply_to, silent, allow_sending_without_reply=True,
+                          files=files)

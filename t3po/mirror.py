@@ -6,9 +6,10 @@ import sqlite3
 import time
 
 from tools.inspect_export import (
-    available, export_media_kind, export_reply_id, export_text, load_chat, self_destruct_notice,
+    export_media_kind, export_reply_id, export_text, self_destruct_notice,
     unprotected_messages,
 )
+from .archive import Archive
 from .speech import SpeechError, UkrainianSpeech
 from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
 
@@ -23,7 +24,7 @@ def paired_owner(db: sqlite3.Connection, bot: int) -> int | None:
     return row[0] if row else None
 
 
-def pair(db: sqlite3.Connection, bot: int, api: Telegram, challenge: str) -> int:
+def pair(db: sqlite3.Connection, bot: int, api: Telegram, challenge: str, *, verify_owner=None) -> int:
     """Accept the fresh one-time challenge only in a human's direct bot chat."""
     if paired_owner(db, bot) is not None:
         raise SetupError("This bot is already paired.")
@@ -40,6 +41,8 @@ def pair(db: sqlite3.Connection, bot: int, api: Telegram, challenge: str) -> int
                     and type(owner) is int and owner > 0 and owner == chat.get("id")
                     and chat.get("type") == "private" and "forward_origin" not in msg
                     and "business_connection_id" not in msg):
+                if verify_owner is not None:
+                    verify_owner(owner)
                 with db:
                     db.execute("INSERT INTO pairing VALUES (?, ?)", (bot, owner))
                 return owner
@@ -65,17 +68,6 @@ def _caption(item, owner):
     return (label + "\n" + export_text(item)).strip()
 
 
-def _read_media(root: Path, ref) -> bytes | None:
-    if not available(root, ref):
-        return None
-    try:
-        with (root / ref).open("rb") as stream:
-            data = stream.read(50 * 1024 * 1024 + 1)
-        return data if 0 < len(data) <= 50 * 1024 * 1024 else None
-    except OSError:
-        return None
-
-
 class MediaMirror:
     def __init__(self, db: sqlite3.Connection, bot: int, friend: int, api: Telegram,
                  speech: UkrainianSpeech, *, interval: float = 0):
@@ -87,10 +79,26 @@ class MediaMirror:
         self.owner, self.friend = owner, friend
         self.scope = (bot, owner, friend)
         self.interval, self.next_post = interval, 0.0
+        db.execute("""CREATE TABLE IF NOT EXISTS selected_chat (
+            bot INTEGER, owner INTEGER, friend INTEGER, PRIMARY KEY(bot, owner))""")
         db.execute("""CREATE TABLE IF NOT EXISTS media (
             bot INTEGER, owner INTEGER, friend INTEGER, original INTEGER,
             mirror INTEGER, done INTEGER DEFAULT 0,
             PRIMARY KEY (bot, owner, friend, original))""")
+        self._check_selection()
+
+    def _check_selection(self):
+        selected = self.db.execute("SELECT friend FROM selected_chat WHERE bot=? AND owner=?",
+                                   self.scope[:2]).fetchone()
+        legacy_other = self.db.execute(
+            "SELECT 1 FROM media WHERE bot=? AND owner=? AND friend<>? LIMIT 1", self.scope).fetchone()
+        if legacy_other or (selected and selected[0] != self.friend):
+            raise SetupError("This bot is already assigned to another conversation.")
+
+    def _bind_selection(self):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO selected_chat VALUES(?,?,?)", self.scope)
+            self._check_selection()
 
     def _post(self, send, *args, **kwargs):
         delay = self.next_post - time.monotonic()
@@ -112,8 +120,8 @@ class MediaMirror:
         ).fetchone()
         return row[0] if row else None
 
-    def _deliver(self, item, kind, parent=None, root=None):
-        silent = root is not None
+    def _deliver(self, item, kind, parent=None, archive=None):
+        silent = archive is not None
         original = item["id"]
         key = (*self.scope, original)
         if item.get("has_protected_content"):
@@ -123,6 +131,7 @@ class MediaMirror:
             caption = _caption(item, self.owner)
         else:
             caption = item.get("caption", "") if not notice else ""
+        self._bind_selection()
         # Commit before contacting Telegram. A timeout must never trigger a duplicate post.
         with self.db:
             claimed = self.db.execute(
@@ -130,7 +139,7 @@ class MediaMirror:
         if not claimed.rowcount:
             return False
         if not notice:
-            source = _read_media(root, item.get("file")) if silent else item.get("file_id")
+            source = archive.read(item.get("file"), 50 * 1024 * 1024) if silent else item.get("file_id")
             if not source:
                 notice = "Media unavailable. Check the original chat."
         if notice:
@@ -195,8 +204,11 @@ class MediaMirror:
 
     def replay(self, path: Path, limit: int | None = None) -> int:
         """Replay only exported videos and voice notes, never text commands."""
-        path = path.resolve(strict=True)
-        chat = load_chat(path)
+        with Archive(path) as archive:
+            return self._replay_media(archive, limit)
+
+    def _replay_media(self, archive, limit):
+        chat = archive.chat
         if type(chat.get("id")) is not int or chat["id"] != self.friend:
             raise SetupError("The export does not match the selected friend.")
         participants = {f"user{self.owner}", f"user{self.friend}"}
@@ -206,7 +218,7 @@ class MediaMirror:
             if not kind and not self_destruct_notice(item):
                 continue
             if (item.get("from_id") not in participants or type(item.get("id")) is not int
-                    or item["id"] <= 0):
+                    or not 0 < item["id"] < 2**63):
                 raise SetupError("Cannot verify a media record in this export.")
             if not self_destruct_notice(item):
                 _caption(item, self.owner)  # Validate before posting any part of the batch.
@@ -215,7 +227,7 @@ class MediaMirror:
         for item, kind in sorted(selected, key=lambda pair: pair[0]["id"]):
             if limit is not None and sent >= limit:
                 break
-            sent += self._deliver(item, kind, export_reply_id(item, self.friend), path.parent)
+            sent += self._deliver(item, kind, export_reply_id(item, self.friend), archive)
         return sent
 
     def incomplete(self) -> int:

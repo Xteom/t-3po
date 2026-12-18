@@ -2,7 +2,7 @@
 
 A private English mirror of one Telegram conversation. Read your friend's Ukrainian messages in English, then reply in English to the same message in the original chat. She keeps using Telegram as usual.
 
-**Current stage · Local setup and planning.** No bot is connected. Nothing has been imported, translated or sent. Development starts with made-up messages.
+**Current stage · Offline export inspection.** The local checker is ready to run and has been tested with made-up messages. No bot is connected. Nothing has been imported, translated or sent.
 
 ## What you can do now
 
@@ -12,11 +12,25 @@ A private English mirror of one Telegram conversation. Read your friend's Ukrain
 
 **What to share here** — “The export is ready” is enough. Keep the token, login codes, API keys and conversation files private. No paid API key or hosting is needed for the offline work.
 
+## Check an export locally
+
+With Python 3.10 or later installed, run this command from the project directory with the path to your own `result.json`.
+
+```sh
+python3 -B tools/inspect_export.py "/path/to/result.json"
+```
+
+Only totals appear in a JSON object. Replies, photos, voice notes and self-destructing messages are overlapping subsets of messages. Service events are counted separately. Unavailable media counts missing or unsafe file references for ordinary messages. If this is higher than expected, check that the media folders stayed beside the JSON and review the export size limit. The checker loads the JSON into memory and reads it locally.
+
+For messages with a positive self-destruct timer, the checker skips media lookups and counts the message under `self_destructing`. The checked-in helper chooses a fixed notice directing the owner to the original chat for that content. Displaying those notices in the mirror, translating messages and sending replies depend on the later bot integration.
+
+The checker rejects unsupported or malformed exports with a generic error. Confirm the participants' identities and import readiness separately before beginning the private preview.
+
 ## Who does what
 
 | Stage | Your part | My part | Ready to advance when… |
 | --- | --- | --- | --- |
-| 1. Offline inspection | Prepare the single-chat export when convenient. | Build a local checker and test malformed exports, replies, missing files and privacy with synthetic data. | The checker reports totals without message content, credentials or network access. |
+| 1. Offline inspection | Prepare the single-chat export when convenient. | Local checker tested with synthetic exports, including replies, missing files, self-destruct timers and malformed inputs. | The checker reports totals without message content, credentials or network access. |
 | 2. Private preview | Start the bot privately, verify the destination and review the proposed translation cost. | Pair only your account, build a translation preview with synthetic examples, and test the destination restriction. | You recognize the private mirror and approve the translation quality, provider and spending limit. |
 | 3. One-time import | Keep Chat Automation disconnected. Review a small sample in your own bot chat before the full run. | Translate incoming history, preserve your English, rebuild reply links, label dates and handle interruptions. | A replay test reaches only the owner, and restarting skips confirmed posts. You accept the timeline. |
 | 4. Live rehearsal | Use a separate test conversation with a willing participant. | Verify incoming translations, photos, voice notes, reply targets, edits, duplicate prevention and rejected sends. | Test replies land on the intended message. Failed or uncertain sends never retry automatically. |

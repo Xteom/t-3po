@@ -116,7 +116,7 @@ The following Bash example starts both Codex modes on the first run. Omit `--cod
 
 #### In your private bot chat
 
-New Telegram album photos arrive as individual copies without buttons. Reply to the photo you want with **`/ocr`** to scan just that image immediately. Standalone photos keep their button, even if several arrive close together. Existing posts stay unchanged.
+New Telegram album photos arrive as individual copies without sender labels or buttons. Written captions and their translations stay with the photo. Reply to the photo you want with **`/ocr`** to scan just that image immediately. Standalone photos keep their sender label and button, even if several arrive close together. Existing posts stay unchanged.
 
 | Action | What happens |
 | --- | --- |

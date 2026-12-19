@@ -606,14 +606,19 @@ class ButtonTests(unittest.TestCase):
 
     def test_album_photos_across_polls_have_no_buttons_and_only_selected_photo_is_read(self):
         controls, requests, session = self.telegram_controls(background=True)
+        controls.mirror.contact_name = "Example contact"
         for mid, file_id in enumerate(("first", "second", "single"), 11):
             extra = {"media_group_id": "album"} if mid < 13 else {}
+            if file_id != "second":
+                extra["caption"] = file_id
             photo = [PHOTO[0], dict(PHOTO[1], file_id=file_id)]
-            controls.handle(live(mid, photo=photo, caption=file_id, **extra))
+            controls.handle(live(mid, photo=photo, **extra))
             controls.flush()
         posts = [payload for method, payload in requests if method == "sendPhoto"]
         self.assertEqual([p["photo"] for p in posts], ["first", "second", "single"])
-        self.assertEqual([p["caption"] for p in posts], ["Friend\nfirst", "Friend\nsecond", "Friend\nsingle"])
+        self.assertEqual(posts[0]["caption"], "first")
+        self.assertNotIn("caption", posts[1])
+        self.assertEqual(posts[2]["caption"], "Example contact\nsingle")
         self.assertEqual(["reply_markup" in p for p in posts], [False, False, True])
         self.assertFalse(any(method in ("sendMessage", "getFile") for method, _ in requests))
         self.cloud.photo.assert_not_called()
@@ -627,6 +632,17 @@ class ButtonTests(unittest.TestCase):
         self.cloud.photo.assert_called_once_with(b"data")
         self.assertEqual(requests[1][1]["reply_parameters"]["message_id"], 101)
         self.assertNotIn("reply_markup", requests[1][1])
+
+    def test_album_captions_keep_translation_and_failure_notice_without_a_sender_line(self):
+        self.ctrl.handle(live(photo=PHOTO, media_group_id="album", caption="Добрий день!"))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Good day!\n➖➖➖➖➖\nДобрий день!")
+        self.cloud.translate.side_effect = RuntimeError()
+        self.offline.return_value = ""
+        self.ctrl.handle(live(12, photo=PHOTO, media_group_id="album", caption="Привіт"))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "[Text translation unavailable]\nПривіт")
+        self.ctrl.handle(live(13, who=23, photo=PHOTO, media_group_id="other", caption="You\nHello"))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "You\nHello")
+        self.api.download.assert_not_called()
 
     def test_telegram_button_round_trip_and_caption_separation(self):
         controls, requests, session = self.telegram_controls()

@@ -410,11 +410,12 @@ class Controls:
         if copy.notice or copy.kind == "sticker":
             return delivery
         source = msg.get("text") or msg.get("caption")
-        if not isinstance(source, str) or not source.strip():
-            delivery.title = self.mirror.live_title(msg, include_sender="photo" in msg)
+        has_text = isinstance(source, str) and bool(source.strip())
+        if not copy.item.get("album_photo"):
+            delivery.title = self.mirror.live_title(msg, include_sender=has_text or "photo" in msg)
+        if not has_text:
             return delivery
         delivery.source = source
-        delivery.title = self.mirror.live_title(msg, include_sender=True)
         delivery.needs_english = (msg["from"]["id"] == self.friend
                                   and bool(re.search("[А-Яа-яІіЇїЄєҐґ]", source)))
         if queued or not self._text_eligible(msg):
@@ -444,6 +445,7 @@ class Controls:
         title, source = delivery.title, delivery.source
         if not source:
             return title
+        prefix = title + "\n" if title else ""
         english = ""
         if delivery.translation is not None:
             try:
@@ -456,8 +458,8 @@ class Controls:
             except Exception:
                 pass
             if not english:
-                return f"{title}\n[Text translation unavailable]\n{source}"
-        return title + "\n" + self._translated(source, english)
+                return f"{prefix}[Text translation unavailable]\n{source}"
+        return prefix + self._translated(source, english)
 
     def _post_next(self):
         # Pop before sending so an unconfirmed Telegram operation can never be retried.

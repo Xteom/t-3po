@@ -9,6 +9,7 @@ import sys
 import warnings
 
 from .archive import Archive
+from .contacts import clean_name, save_label, saved_label, suggested_name
 from .history import PreviewError, sample, timeline
 from .importer import HistoryImporter, summary
 from .mirror import SetupError, pair, paired_owner
@@ -19,10 +20,59 @@ from .vision import PhotoText
 
 
 def _confirm(question: str, word: str = "yes") -> bool:
-    if input(f"{question} Type {word} to continue > ").strip().lower() == word:
+    choices = ("y", "yes") if word == "yes" else (word,)
+    if input(f"{question} Type {' or '.join(choices)} to continue > ").strip().lower() in choices:
         return True
     print("Stopped. Run setup again to continue.")
     return False
+
+
+def _require_terminal():
+    if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        raise SetupError("Run this command in a private terminal without pipes or redirection.")
+
+
+def _choose_label(db, scope, chat):
+    default = saved_label(db, scope) or (suggested_name(chat) if chat else "Friend")
+    answer = input(f"Contact label for new posts [{default}]. Press Enter or y to keep it, "
+                   "or type a new name > ").strip()
+    name = default if answer.lower() in ("", "y", "yes") else clean_name(answer)
+    if not name:
+        raise SetupError("Use a single-line contact name up to 80 characters. “You” is reserved.")
+    save_label(db, scope, name)
+    return name
+
+
+def run_contact(path: Path | None, data: Path):
+    """Set the label after import without a token or a connection to Telegram."""
+    _require_terminal()
+    if not (data / "mirror.sqlite3").is_file():
+        raise SetupError("Pair and select a conversation using setup first.")
+    with database(data) as db:
+        chat = None
+        default = data / "import" / "history.zip"
+        if path is not None or default.is_file():
+            with Archive(path or default) as source:
+                chat = source.chat
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='selected_chat'").fetchone():
+            raise SetupError("Select a conversation using setup first.")
+        scopes = db.execute("""SELECT bot, owner, friend FROM selected_chat
+                               JOIN pairing USING(bot,owner)""").fetchall()
+        if chat is not None:
+            scopes = [scope for scope in scopes if scope[2] == chat.get("id")]
+        if len(scopes) != 1:
+            raise SetupError("Could not identify one paired conversation. Use setup with the matching bot.")
+        scope = scopes[0]
+        if db.execute("""SELECT 1 FROM media WHERE (bot,owner,friend)=(?,?,?)
+                         AND done=0 LIMIT 1""", scope).fetchone():
+            raise SetupError("Finish the interrupted item in setup before changing the contact label.")
+        if chat is not None:
+            try:
+                timeline(chat, owner=scope[1], friend=scope[2])
+            except (ValueError, TypeError, OverflowError, OSError):
+                raise SetupError("The export does not match the paired conversation.") from None
+        _choose_label(db, scope, chat)
+        print("Contact label saved privately. Existing posts are unchanged.")
 
 
 def _token() -> str:
@@ -136,13 +186,17 @@ def _wizard(source, models, data):
     with database(data) as db:
         bot, api = _connect(db, source.chat)
         importer = HistoryImporter(db, bot, source.chat["id"], api, speech, translate, vision)
+        # A partially delivered post must retain its original heading and checksum.
+        if importer.incomplete():
+            print("Keeping the previous sender label for this interrupted import.")
+        else:
+            importer.contact_name = _choose_label(db, importer.scope, source.chat)
         _deliver(importer, source, entries)
 
 
 def run_setup(path: Path, models: Path, data: Path) -> None:
     """Check the export locally, then offer private pairing and a staged replay."""
-    if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
-        raise SetupError("Run setup in a private terminal without pipes or redirection.")
+    _require_terminal()
     try:
         with Archive(path) as source:
             _wizard(source, models, data)

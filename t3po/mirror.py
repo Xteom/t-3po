@@ -10,6 +10,7 @@ from tools.inspect_export import (
     unprotected_messages,
 )
 from .archive import Archive
+from .contacts import saved_label
 from .speech import SpeechError, UkrainianSpeech
 from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
 
@@ -61,8 +62,8 @@ def _live_kind(msg):
     return None
 
 
-def _caption(item, owner):
-    sender = "You" if item["from_id"] == f"user{owner}" else "Friend"
+def _caption(item, owner, contact_name):
+    sender = "You" if item["from_id"] == f"user{owner}" else (contact_name or "Friend")
     timestamp = datetime.fromtimestamp(int(item["date_unixtime"]), timezone.utc)
     label = f"{sender} · {timestamp:%Y-%m-%d %H:%M} UTC"
     return (label + "\n" + export_text(item)).strip()
@@ -86,6 +87,7 @@ class MediaMirror:
             mirror INTEGER, done INTEGER DEFAULT 0,
             PRIMARY KEY (bot, owner, friend, original))""")
         self._check_selection()
+        self.contact_name = saved_label(db, self.scope)
 
     def _check_selection(self):
         selected = self.db.execute("SELECT friend FROM selected_chat WHERE bot=? AND owner=?",
@@ -128,7 +130,7 @@ class MediaMirror:
             return False
         notice = self_destruct_notice(item)
         if silent and not notice:
-            caption = _caption(item, self.owner)
+            caption = _caption(item, self.owner, self.contact_name)
         else:
             caption = item.get("caption", "") if not notice else ""
         self._bind_selection()
@@ -200,6 +202,9 @@ class MediaMirror:
             "media_type": {"voice": "voice_message", "video_note": "video_message"}.get(kind, "video_file"),
             "self_destruct_period_seconds": msg.get("self_destruct_period_seconds", 0),
         }
+        if self.contact_name and not self_destruct_notice(item):
+            sender = self.contact_name if msg["from"]["id"] == self.friend else "You"
+            item["caption"] = sender + ("\n" + item["caption"] if item["caption"] else "")
         return self._deliver(item, kind, msg.get("reply_to_message", {}).get("message_id"))
 
     def replay(self, path: Path, limit: int | None = None) -> int:
@@ -221,7 +226,7 @@ class MediaMirror:
                     or not 0 < item["id"] < 2**63):
                 raise SetupError("Cannot verify a media record in this export.")
             if not self_destruct_notice(item):
-                _caption(item, self.owner)  # Validate before posting any part of the batch.
+                _caption(item, self.owner, self.contact_name)  # Validate before posting any part of the batch.
             selected.append((item, kind))
         sent = 0
         for item, kind in sorted(selected, key=lambda pair: pair[0]["id"]):

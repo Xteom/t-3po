@@ -240,3 +240,22 @@ class MirrorTests(unittest.TestCase):
         sleep.assert_called_with(8)
         self.assertEqual(self.api.send_media.call_count, 2)
         self.api.send_text.assert_called_once()
+
+    def test_live_and_replayed_media_use_only_the_saved_name_for_this_pair(self):
+        from t3po.contacts import save_label
+        save_label(self.db, (9, 23, 45), "Олена")
+        mirror = MediaMirror(self.db, 9, 45, self.api, self.speech)
+        self.speech.translate.return_value = ""
+        self.assertTrue(mirror.live(live("voice", 40, caption="From my friend")))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Олена\nFrom my friend")
+        self.assertTrue(mirror.live(live("voice", 41, **{"from": {"id": 23}})))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "You")
+        self.assertTrue(mirror.live(live("video_note", 42)))
+        self.assertEqual(self.api.send_text.call_args.args[0], "Олена")
+        (self.root / "movie.mp4").write_bytes(b"clip")
+        mirror.replay(self.archive({"media_type": "video_file", "file": "movie.mp4"}))
+        self.assertTrue(self.api.send_media.call_args.kwargs["caption"].startswith("Олена ·"))
+        self.db.execute("INSERT INTO pairing VALUES (10,23)")
+        other = MediaMirror(self.db, 10, 45, self.api, self.speech)
+        self.assertTrue(other.live(live("voice", 40, caption="Original")))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Original")

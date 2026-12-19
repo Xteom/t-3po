@@ -17,7 +17,8 @@ from t3po.state import database
 from t3po.telegram import TelegramError, TelegramRateLimit, TelegramRejected
 
 
-READY = ("yes", "yes", "yes", "yes")  # Permission, preview, friend, disconnected bot.
+VERIFIED = ("yes", "yes", "yes", "yes")  # Permission, preview, friend, disconnected bot.
+READY = (*VERIFIED, "")  # Accept the suggested contact label.
 
 
 def message(n, text, sender=845931, **kw):
@@ -106,7 +107,7 @@ class TerminalSetup(unittest.TestCase):
         self.assertNotIn("9:from_env", self.out.getvalue())
 
     def test_explicit_consent_and_local_preview_before_credentials(self):
-        for replies in [("y",), ("yes", "")]:
+        for replies in [("no",), ("yes", "")]:
             out = self.wizard(*replies)
             self.assertIn("Media unavailable", out)
             self.assertIn("audio", out)
@@ -250,7 +251,7 @@ class TerminalSetup(unittest.TestCase):
         self.assertIn("reply link", out)
         self.assertIn("media-only", out)
         self.api.send_text.assert_not_called()
-        self.wizard(*READY, "seen", "yes", "")
+        self.wizard(*VERIFIED, "seen", "yes", "")
         self.api.send_text.assert_called_once()
         post = self.api.send_text.call_args
         self.assertIn("last part", post.args[0])
@@ -267,8 +268,104 @@ class TerminalSetup(unittest.TestCase):
 
     def test_verified_absent_does_not_send_until_trial_confirmed(self):
         self.interrupted_post()
-        self.wizard(*READY, "absent", "")
+        self.wizard(*VERIFIED, "absent", "")
         self.api.send_text.assert_not_called()
         self.wizard(*READY, "yes", "")
         self.api.send_text.assert_called_once()
         self.assertIn("Привіт", self.api.send_text.call_args.args[0])
+
+    def test_short_confirmations_through_trial_cannot_authorize_bulk(self):
+        out = self.wizard(" Y ", "y", "y", "YES", "Y", "y", "y")
+        self.assertIn("y or yes", out)
+        self.assertIn("Type all", out)
+        self.api.send_text.assert_called_once()
+        self.assertTrue(self.api.send_text.call_args.args[0].startswith("Secret name ·"))
+        self.wizard(*READY, "Y", "ALL")
+        self.assertEqual(self.api.send_text.call_count, 4)
+        self.assertTrue(self.api.send_text.call_args_list[1].args[0].startswith("You ·"))
+
+    def test_contact_override_is_saved_for_future_imports_and_never_renames_old_posts(self):
+        self.wizard(*VERIFIED, "Оксана (Oksana)", "y", "")
+        self.assertTrue(self.api.send_text.call_args.args[0].startswith("Оксана (Oksana) ·"))
+        self.wizard(*READY, "y", "all")
+        self.assertTrue(self.api.send_text.call_args_list[1].args[0].startswith("You ·"))
+        self.assertTrue(self.api.send_text.call_args_list[2].args[0].startswith("Оксана (Oksana) ·"))
+        self.assertEqual(self.api.send_text.call_count, 4)
+        self.assertNotIn("Secret name", self.api.send_text.call_args_list[2].args[0])
+
+    def test_verified_legacy_chat_can_set_name_offline_and_reuse_after_deleting_export(self):
+        from t3po import __main__ as cli
+        self.wizard(*READY, "yes", "all")
+        with database(self.data) as db:
+            db.execute("DROP TABLE IF EXISTS contact_labels")
+        self.api.reset_mock()
+        self.transport.reset_mock()
+        with patch.object(cli, "PRIVATE", self.data), patch.object(cli, "Telegram", side_effect=AssertionError):
+            with patch("builtins.input", return_value="") as prompt:
+                self.assertEqual(cli.main(["contact", str(self.path)]), 0)
+                self.assertIn("Secret name", prompt.call_args.args[0])
+            self.path.unlink()
+            with patch("builtins.input", return_value="Сонце") as prompt:
+                self.assertEqual(cli.main(["contact"]), 0)
+                self.assertIn("Secret name", prompt.call_args.args[0])
+        self.transport.assert_not_called()
+        self.api.send_text.assert_not_called()
+        self.assertFalse(self.api.method_calls)
+        with database(self.data) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM media WHERE done=1").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT name FROM contact_labels").fetchone()[0], "Сонце")
+
+    def test_offline_contact_refuses_busy_database_and_mismatched_export(self):
+        self.wizard(*READY, "yes", "all")
+        with patch("builtins.input", side_effect=AssertionError), database(self.data):
+            with self.assertRaisesRegex(SetupError, "active"):
+                setup.run_contact(self.path, self.data)
+        self.export(message(1, "Another owner", sender=4321))
+        with patch("builtins.input", side_effect=AssertionError):
+            with self.assertRaises(SetupError):
+                setup.run_contact(self.path, self.data)
+
+    def test_interrupted_legacy_message_keeps_the_old_heading_until_complete(self):
+        self.export(message(1, "x" * 5000))
+        self.api.send_text.side_effect = [321, TelegramRejected(403)]
+        with self.assertRaises(TelegramRejected):
+            self.wizard(*VERIFIED, "Friend", "yes")
+        with database(self.data) as db:
+            db.execute("DROP TABLE IF EXISTS contact_labels")
+        with patch("builtins.input", side_effect=AssertionError), self.assertRaises(SetupError):
+            setup.run_contact(self.path, self.data)
+        self.api.send_text.side_effect = [322]
+        self.wizard(*VERIFIED, "y")
+        self.assertEqual(self.api.send_text.call_count, 3)
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 321)
+        self.assertTrue(self.api.send_text.call_args.args[0].startswith("x"))
+
+    def test_contact_name_fallback_skips_other_senders_and_hidden_messages(self):
+        self.export(message(1, "", sender=567891, **{"from": "Me"}),
+                    message(2, "", has_protected_content=True, **{"from": "Private"}),
+                    message(3, "", self_destruct_period_seconds=4, **{"from": "Protected"}),
+                    message(4, "Hi", **{"from": "Марія (Maria)"}))
+        chat = json.loads(self.path.read_text())
+        chat["name"] = "   "
+        self.path.write_text(json.dumps(chat))
+        self.wizard(*READY, "y", "all")
+        self.assertIn("Марія (Maria) ·", self.api.send_text.call_args.args[0])
+        self.assertNotIn("Protected", self.out.getvalue())
+
+    def test_unsafe_labels_cannot_forge_sender_or_terminal_instructions(self):
+        chat = json.loads(self.path.read_text())
+        chat["name"] = "Fake\x1b[2J\r\nYou\u202e"
+        self.path.write_text(json.dumps(chat))
+        self.wizard(*READY, "y", "")
+        self.assertNotIn("\x1b", self.out.getvalue())
+        self.assertNotIn("\u202e", self.out.getvalue())
+        self.assertTrue(self.api.send_text.call_args.args[0].startswith("Friend ·"))
+        with self.assertRaises(SetupError):
+            self.wizard(*VERIFIED, "You", "y")
+
+    def test_sender_label_is_visible_and_cannot_impersonate_the_owner(self):
+        from t3po.contacts import clean_name
+        for invalid in ("Y\u200dou", "Yo\ufe0fu", "Ｙｏｕ", "\u200d", "\ufe0f", " " * 5):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(clean_name(invalid))
+        self.assertEqual(clean_name("Олена 👩‍💻"), "Олена 👩‍💻")

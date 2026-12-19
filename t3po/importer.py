@@ -38,10 +38,10 @@ def summary(source, entries) -> str:
             "translation and extra replies.")
 
 
-def _body(entry, translate):
+def _body(entry, translate, contact_name):
     if entry.notice:
         return entry.label
-    lines = [entry.heading]
+    lines = [entry.heading(contact_name)]
     if entry.kind is None and entry.label:
         lines.append(entry.label)
     if entry.needs_translation:
@@ -96,7 +96,7 @@ class HistoryImporter(MediaMirror):
                 labels = {"main": "main post", "caption": "label or caption", "text": "text continuation",
                           "audio": "audio translation", "photo": "photo text translation"}
                 label = labels.get((part or "").partition(":")[0], "media update")
-                return f"Timeline item {number} · {entry.heading} · {label}"
+                return f"Timeline item {number} · {entry.heading(self.contact_name)} · {label}"
         raise SetupError("The unconfirmed item is missing from this export. Resume with the original archive.")
 
     def reconcile(self, decision):
@@ -167,7 +167,7 @@ class HistoryImporter(MediaMirror):
     def _record(self, source, entry):
         original = entry.original
         reply = self._lookup(entry.parent) if entry.parent else None
-        body = _body(entry, self.translate)
+        body = _body(entry, self.translate, self.contact_name)
         layout = sha256(body.encode()).digest()
         previous = self.db.execute(
             f"SELECT route FROM history_parts WHERE {_SCOPE} AND original=? AND part='main'",

@@ -25,12 +25,27 @@ If media are missing, you can re-export before posting. Once a placeholder has b
 
 ### What the wizard asks you to do
 
+Use `y` or `yes` at ordinary confirmation prompts. Uppercase works too. The bulk import and recovery steps keep their own explicit keywords.
+
 - Confirm permission, then review a five-message sample in the terminal. **Private messages may remain in terminal scrollback.** Verify the selected conversation and sender labels before continuing. The sample shows media labels and translates text and captions locally.
 - Confirm that Chat Automation is disconnected. Enter the bot token at the hidden prompt. Keep the token and one-time command private. An existing `T3PO_BOT_TOKEN` environment variable takes precedence. T-3PO never asks for a Telegram account login code.
 - On first pairing, send the complete printed `/start` command to **your own bot** within three minutes. The wizard checks the senders against the export before saving the pairing.
-- Type `yes` to send one pending item privately. Inspect that item in Telegram. Type `all` to send the remaining history. Any other answer stops the import. A single item may include separate replies for a label, long caption, translated speech or image text.
+- After account verification, the wizard suggests the contact name from the export or your previously saved label. Press Enter or type `y` to accept, or type a different label. The earlier preview uses generic sender labels for privacy.
+- Type `y` or `yes` to send one pending item privately. Inspect that item in Telegram. Type `all` to send the remaining history. Any other answer stops the import. A single item may include separate replies for a label, long caption, translated speech or image text.
 
 Keep the computer awake and the terminal open. T-3PO spaces requests at least 1.05 seconds apart to respect [Telegram's per-chat rate guidance](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this). Model processing, uploads and rate limits add time. All history posts use silent notifications. They appear as new bot messages with original sender and UTC date labels. The importer never sends, forwards, reacts, marks messages read or types in the original conversation.
+
+### Set a contact label after import
+
+Once the importer has exited, run this in a private terminal. The command uses the existing local pairing. It needs no token and sends nothing.
+
+```sh
+.venv/bin/python -B -m t3po contact
+```
+
+The first suggestion comes from the exported chat name. If that is missing, T-3PO looks for the contact's name on an eligible message and falls back to `Friend`. To use a different archive, supply its path after `contact`. With no archive and one paired chat, you can type a name manually. A saved label takes precedence on later runs.
+
+New history posts and live media use the chosen label. Your own messages use `You`. Previously delivered posts stay unchanged. The name is saved in the private database for the verified bot, owner and chat. Routing always uses numeric IDs. If an item was interrupted, finish it with `setup` before changing the label so its original text remains consistent.
 
 ## What gets copied
 
@@ -51,7 +66,7 @@ Cyrillic text is assumed to be Ukrainian for this chat. Other languages, acronym
 
 Press Ctrl+C to stop. Run `setup` again with the same bot, archive and local database. Completed records and confirmed parts are skipped. A confirmed rate-limit rejection gets one delayed retry. If delivery is uncertain, inspect your private bot chat first. Type `seen` only if that post arrived, or `absent` only after confirming it did not. Press Enter if unsure. A post confirmed manually may lack a reply link because its Telegram ID was never returned.
 
-Keep the export until you have verified the imported timeline and any missing media. The wizard leaves Chat Automation off and never deletes the archive. **Keep the pairing database** at `~/.local/share/t-3po/mirror.sqlite3`. It contains numeric IDs, delivery state and part types. It contains no tokens, transcripts, captions or media. While a post is incomplete, a temporary checksum helps detect changes to text between attempts. If setup reports a changed partial item, restore the same archive and models. The checksum is cleared when the item finishes. Removing it loses pairing and duplicate protection. An older installation with `private/mirror.sqlite3` should move the database to the new location while all processes are stopped, retaining a private backup. Never overwrite an existing destination.
+Keep the export until you have verified the imported timeline and any missing media. The wizard leaves Chat Automation off and never deletes the archive. **Keep the pairing database** at `~/.local/share/t-3po/mirror.sqlite3`. It contains the chosen contact label, numeric IDs, delivery state and part types. It contains no tokens, transcripts, captions or media. While a post is incomplete, a temporary checksum helps detect changes to text between attempts. If setup reports a changed partial item, restore the same archive and models. The checksum is cleared when the item finishes. Removing it loses pairing and duplicate protection. An older installation with `private/mirror.sqlite3` should move the database to the new location while all processes are stopped, retaining a private backup. Never overwrite an existing destination.
 
 ## Other commands
 

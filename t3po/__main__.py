@@ -38,6 +38,8 @@ def options(argv):
     preview.add_argument("clip", type=Path)
     check = commands.add_parser("check", help="Check export coverage offline without showing messages")
     setup = commands.add_parser("setup", help="Preview, pair and confirm a private history import")
+    contact = commands.add_parser("contact", help="Change a paired contact label locally without posting")
+    contact.add_argument("export", type=Path, nargs="?", help="Optional single-chat ZIP or result.json")
     sample = commands.add_parser("preview-chat", help="Preview a short chat sample offline in this terminal")
     for sub in (check, setup, sample):
         sub.add_argument("export", type=Path, nargs="?", default=PRIVATE / "import" / "history.zip",
@@ -80,6 +82,10 @@ def run(args):
     if args.command not in ("check", "preview", "preview-chat"):
         if (MODELS.parent / "mirror.sqlite3").exists() and not (PRIVATE / "mirror.sqlite3").exists():
             raise SetupError("Move the existing pairing database to the private data directory first. See README.")
+    if args.command == "contact":
+        from .setup import run_contact
+        run_contact(args.export, PRIVATE)
+        return
     if args.command == "setup":
         from .setup import run_setup
         run_setup(args.export, MODELS, PRIVATE)

@@ -30,9 +30,8 @@ class Entry:
     ref: str | None
     notice: bool
 
-    @property
-    def heading(self) -> str:
-        sender = "Friend" if self.friend else "You"
+    def heading(self, contact_name=None) -> str:
+        sender = (contact_name or "Friend") if self.friend else "You"
         return f"{sender} · {self.date:%Y-%m-%d %H:%M} UTC"
 
     @property
@@ -120,7 +119,7 @@ def sample(entries, translate, start=1, limit=5):
              f"Estimated local text translation: {len(candidates)} messages, {characters} characters",
              "Offline sample only. Attachments and audio are not opened."]
     for number, entry in enumerate(entries[start - 1:start - 1 + limit], start):
-        header = f"#{number}  {entry.heading}"
+        header = f"#{number}  {entry.heading()}"
         if entry.is_reply:
             parent = positions.get(entry.parent)
             header += f" · reply to #{parent}" if parent and parent < number else " · reply unavailable"

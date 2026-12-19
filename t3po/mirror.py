@@ -12,6 +12,7 @@ from tools.inspect_export import (
 from .archive import Archive
 from .contacts import saved_label
 from .context import disappearing, restricted
+from .forwarding import FORWARDED, is_forwarded
 from .speech import SpeechError, UkrainianSpeech
 from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
 
@@ -76,10 +77,17 @@ def largest_photo(msg):
     return max(valid, key=lambda p: p["width"] * p["height"], default=None)
 
 
-def _caption(item, owner, contact_name):
+def _export_title(item, owner, contact_name):
     sender = "You" if item["from_id"] == f"user{owner}" else (contact_name or "Friend")
     timestamp = datetime.fromtimestamp(int(item["date_unixtime"]), timezone.utc)
     label = f"{sender} · {timestamp:%Y-%m-%d %H:%M} UTC"
+    if is_forwarded(item):
+        label += "\n" + FORWARDED
+    return label
+
+
+def _caption(item, owner, contact_name):
+    label = _export_title(item, owner, contact_name)
     return (label + "\n" + export_text(item)).strip()
 
 
@@ -136,7 +144,7 @@ class MediaMirror:
         ).fetchone()
         return row[0] if row else None
 
-    def _deliver(self, item, kind, parent=None, archive=None, *, render=None):
+    def _deliver(self, item, kind, parent=None, archive=None, *, render=None, unavailable_title=""):
         silent = archive is not None
         original = item["id"]
         key = (*self.scope, original)
@@ -160,6 +168,10 @@ class MediaMirror:
             source = archive.read(item.get("file"), 50 * 1024 * 1024) if silent else item.get("file_id")
             if not source:
                 notice = "Media unavailable. Check the original chat."
+                if silent and is_forwarded(item):
+                    unavailable_title = _export_title(item, self.owner, self.contact_name)
+                if unavailable_title:
+                    notice = unavailable_title + "\n" + notice
         if notice:
             posted = self._post(self.api.send_text, notice, silent=silent)
         else:
@@ -211,6 +223,13 @@ class MediaMirror:
                 and type(connection["user"].get("id")) is int and connection["user"]["id"] == self.owner
                 and type(connection.get("user_chat_id")) is int and connection["user_chat_id"] == self.owner)
 
+    def live_title(self, msg, *, include_sender=False):
+        """Build the visible sender lines without including any origin details."""
+        sender = (self.contact_name or "Friend") if msg["from"]["id"] == self.friend else "You"
+        if is_forwarded(msg):
+            return sender + "\n" + FORWARDED
+        return sender if self.contact_name or include_sender else ""
+
     def live(self, update: dict, *, render=None) -> bool:
         """Verify the connection and claim a delivery before rendering any content."""
         msg = update.get("business_message")
@@ -249,8 +268,8 @@ class MediaMirror:
             item["file_id"] = media.get("file_id")
             if render is None:
                 item["caption"] = msg.get("caption", "")
-                if self.contact_name:
-                    label = self.contact_name if sender["id"] == self.friend else "You"
+                label = self.live_title(msg)
+                if label:
                     item["caption"] = label + ("\n" + item["caption"] if item["caption"] else "")
         parent = msg.get("reply_to_message")
         reply = None
@@ -259,7 +278,8 @@ class MediaMirror:
                 and parent.get("business_connection_id", msg["business_connection_id"])
                     == msg["business_connection_id"]):
             reply = parent.get("message_id")
-        return self._deliver(item, kind, reply, render=(lambda: render(msg)) if render else None)
+        return self._deliver(item, kind, reply, render=(lambda: render(msg)) if render else None,
+                             unavailable_title=self.live_title(msg) if is_forwarded(msg) else "")
 
     def replay(self, path: Path, limit: int | None = None) -> int:
         """Replay only exported videos and voice notes, never text commands."""

@@ -4,6 +4,7 @@ from collections import Counter
 from hashlib import sha256
 from math import ceil
 
+from .forwarding import FORWARDED
 from .history import timeline
 from .mirror import MediaMirror, SetupError
 from .speech import SpeechError
@@ -38,7 +39,7 @@ def summary(source, entries) -> str:
             "translation and extra replies.")
 
 
-def _body(entry, translate, contact_name):
+def _body(entry, translate, contact_name, previous_layout=None):
     if entry.notice:
         return entry.label
     lines = [entry.heading(contact_name)]
@@ -56,6 +57,13 @@ def _body(entry, translate, contact_name):
         lines.append(entry.text)
     elif not entry.kind and not entry.label:
         lines.append("[Unsupported message]")
+    if entry.forwarded:
+        # A confirmed pre-label main post fixes the offsets of every continuation.
+        if previous_layout is not None:
+            legacy_body = "\n".join(lines)
+            if sha256(legacy_body.encode()).digest() == previous_layout:
+                return legacy_body
+        lines.insert(1, FORWARDED)
     return "\n".join(lines)
 
 
@@ -172,11 +180,11 @@ class HistoryImporter(MediaMirror):
     def _record(self, source, entry):
         original = entry.original
         reply = self._lookup(entry.parent) if entry.parent else None
-        body = _body(entry, self.translate, self.contact_name)
-        layout = sha256(body.encode()).digest()
         previous = self.db.execute(
-            f"SELECT route FROM history_parts WHERE {_SCOPE} AND original=? AND part='main'",
+            f"SELECT route, layout FROM history_parts WHERE {_SCOPE} AND original=? AND part='main'",
             (*self.scope, original)).fetchone()
+        body = _body(entry, self.translate, self.contact_name, previous[1] if previous else None)
+        layout = sha256(body.encode()).digest()
         # The confirmed main post determines how much text remains, even if a file
         # became available later or Telegram previously rejected the media.
         route = previous[0] if previous else None

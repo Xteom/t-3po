@@ -45,13 +45,14 @@ Once the importer has exited, run this in a private terminal. The command uses t
 
 The first suggestion comes from the exported chat name. If that is missing, T-3PO looks for the contact's name on an eligible message and falls back to `Friend`. To use a different archive, supply its path after `contact`. With no archive and one paired chat, you can type a name manually. A saved label takes precedence on later runs.
 
-New history posts and live media use the chosen label. Your own messages use `You`. Previously delivered posts stay unchanged. The name is saved in the private database for the verified bot, owner and chat. Routing always uses numeric IDs. If an item was interrupted, finish it with `setup` before changing the label so its original text remains consistent.
+New history posts and live messages use the chosen label. Your own messages use `You`. Previously delivered posts stay unchanged. The name is saved in the private database for the verified bot, owner and chat. Routing always uses numeric IDs. If an item was interrupted, finish it with `setup` before changing the label so its original text remains consistent.
 
 ## What gets copied
 
 | Original | Private mirror |
 | --- | --- |
 | Text and captions | Your wording stays intact. Your friend's Cyrillic text gets an English translation alongside the original. Commands remain text and link previews are disabled. |
+| Forwarded messages | **↪ Forwarded** appears below the sender when Telegram marks a message as forwarded. The label omits the original source. Replies to forwards get no label of their own unless they are also forwarded. |
 | Replies | A native reply links to a confirmed earlier copy when possible. Missing or external parents stay unlinked. |
 | Photos | Original photo with a **🔍 Read & translate** button. Use it once the listener is running. Photos over 10 MB and up to 50 MB travel as documents. |
 | Videos, round videos and voice notes | Original playable media first, then a reply for detected Ukrainian speech. Videos sent as files stay documents. |
@@ -82,7 +83,11 @@ The separate `pair` and `replay-media` commands remain available for media-only 
 
 ### Live translation after import
 
-Wait for the importer to finish and verify its timeline. Run only one process for the bot. For live messages, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** to just the selected conversation. Keep sending, edits, deletes, payment and profile permissions off. The listener verifies the private chat and owner for each connection. There is no outbound relay to the other person.
+Wait for the importer to finish and verify its timeline. Run only one process for the bot. For live messages, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** to just the selected conversation. Keep sending, edits, deletes, payment and profile permissions off. The listener verifies the private chat and owner for each connection.
+
+**Send messages to your contact in the original conversation.** The private bot chat accepts commands and button taps while the listener runs. Ordinary text you type there stays in that chat. Starting the listener does not relay it later.
+
+Forwarded text and captions use local translation and stay out of the conversation context. The live listener skips forwarded photos, including their captions. [Telegram's forwarding metadata](https://core.telegram.org/bots/api#messageorigin) describes where a message came from and cannot reliably identify news photos. The history importer still handles exported photos separately.
 
 Agree with your contact on any cloud use before enabling it. Automatic text translation shares eligible incoming text and captions with OpenAI. When context is on, excerpts can include both participants' words. Image processing shares the entire selected photo, which can include faces or personal details. The two settings are independent. Review [Telegram's content terms](https://telegram.org/tos/content-licensing), [its business bot rules](https://telegram.org/tos/bot-developers) and [ChatGPT data controls](https://help.openai.com/en/articles/7730893-data-controls-in-chatgpt).
 
@@ -168,6 +173,7 @@ The optional photo reader uses Pillow, tesserocr and the [Apache-2.0 Tesseract f
 
 ## Project notes
 
+- [Forwarded labels](docs/superpowers/specs/2026-12-18-forwarded-labels-design.md)
 - [Photo controls plan](docs/superpowers/plans/2026-12-18-photo-controls.md)
 - [Live translation design](docs/superpowers/specs/2026-12-18-live-translation-design.md)
 - [Photo button design](docs/superpowers/specs/2026-12-18-photo-button-design.md)

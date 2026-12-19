@@ -50,6 +50,43 @@ class ImportTest(unittest.TestCase):
         self.posts.append((args, kwargs))
         return 100 + len(self.posts)
 
+    def test_forwards_mark_text_captions_and_sticker_label_replies_once(self):
+        s = source(msg(1, "Як справи?", forwarded_from="Example Source"),
+                   msg(2, "Caption", 23, forwarded_from_id="channel400", photo="visible.jpg"),
+                   msg(3, file="s.webp", media_type="sticker", forward_origin={}),
+                   msg(4, "Reply", reply_to_message_id=1))
+        self.assertEqual(self.importer.run(s, limit=None), 4)
+        self.assertEqual(self.new().run(s, limit=None), 0)
+        friend = "Friend · 2024-01-01 00:00 UTC"
+        self.assertEqual(self.posts[0][0][0], friend + "\n↪ Forwarded\nHow are you?\nЯк справи?")
+        self.assertEqual(self.posts[1][1]["caption"], "You · 2024-01-01 00:00 UTC\n↪ Forwarded\nCaption")
+        self.assertEqual(self.posts[2][1]["caption"], "")
+        self.assertEqual(self.posts[3][0][0], friend + "\n↪ Forwarded")
+        self.assertEqual(self.posts[3][1]["reply_to"], 103)
+        self.assertEqual(self.posts[4][0][0], friend + "\nReply")
+        self.assertEqual(self.posts[4][1]["reply_to"], 101)
+        self.translate.assert_called_once_with("Як справи?")
+
+    def test_legacy_forward_continuation_requires_exact_old_body(self):
+        text = "як" * 2600
+        s = source(msg(1, text, forwarded_from="Example Source"))
+        old_body = "Friend · 2024-01-01 00:00 UTC\nHow are you?\n" + text
+        key = (9, 23, 45, 1)
+        with self.db:
+            self.db.execute("INSERT INTO media VALUES(?,?,?,?,?,0)", (*key, 101))
+            self.db.execute("INSERT INTO history_parts VALUES(?,?,?,?,?,?,?,?)",
+                            (*key, "main", 101, "text", sha256(old_body.encode()).digest()))
+        self.translate.return_value = "Changed"
+        with self.assertRaisesRegex(SetupError, "changed"):
+            self.new().run(s)
+        self.api.send_text.assert_not_called()
+        self.translate.reset_mock()
+        self.translate.return_value = "How are you?"
+        self.assertEqual(self.new().run(s), 1)
+        self.assertEqual(self.posts, [((old_body[4096:],),
+                                     {"silent": True, "reply_to": 101, "allow_sending_without_reply": True})])
+        self.translate.assert_called_once_with(text)
+
     def test_ordered_reply_mapping_preserves_owner_text_and_rich_ukrainian(self):
         s = source(msg(5, "I am good", 23, reply_to_message_id=2),
                    msg(2, ["Як ", {"text": "справи?"}]), msg(8, "early", date_unixtime="1704067199"),

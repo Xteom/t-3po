@@ -97,6 +97,44 @@ class MirrorTests(unittest.TestCase):
         self.api.send_media.assert_called_once()
         self.api.send_text.assert_not_called()
 
+    def test_direct_live_forwarded_media_labels_both_senders(self):
+        self.speech.translate.return_value = ""
+        event = live("video", caption="A song", forward_sender_name="Private source")
+        self.assertTrue(self.mirror.live(event))
+        self.assertFalse(self.mirror.live(event))
+        self.api.send_media.assert_called_once()
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Friend\n↪ Forwarded\nA song")
+        self.assertTrue(self.mirror.live(live("video_note", 12, forward_origin={}, **{"from": {"id": 23}})))
+        self.assertEqual(self.api.send_text.call_args.args[0], "You\n↪ Forwarded")
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 101)
+
+    def test_media_replay_preserves_timestamp_and_labels_forwarded_clips_once(self):
+        (self.root / "clip.mp4").write_bytes(b"clip")
+        path = self.archive({"media_type": "video_file", "file": "clip.mp4", "text": "A clip",
+                             "forwarded_from": "Private source"},
+                            {"media_type": "video_message", "file": "clip.mp4", "from_id": "user23",
+                             "forwarded_from_id": "user99"})
+        self.speech.translate.return_value = ""
+        self.assertEqual(self.mirror.replay(path), 2)
+        self.assertEqual(self.mirror.replay(path), 0)
+        self.assertEqual(self.api.send_media.call_args_list[0].kwargs["caption"],
+                         "Friend · 1970-01-01 00:16 UTC\n↪ Forwarded\nA clip")
+        self.assertEqual(self.api.send_text.call_args.args[0], "You · 1970-01-01 00:16 UTC\n↪ Forwarded")
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 101)
+        self.assertTrue(self.api.send_text.call_args.kwargs["silent"])
+
+    def test_unavailable_forwarded_media_keeps_the_sender_and_label(self):
+        path = self.archive({"media_type": "video_file", "file": "missing.mp4",
+                             "forwarded_from": "Private source"})
+        self.assertEqual(self.mirror.replay(path), 1)
+        self.assertEqual(self.api.send_text.call_args.args[0],
+                         "Friend · 1970-01-01 00:16 UTC\n↪ Forwarded\nMedia unavailable. Check the original chat.")
+        self.assertTrue(self.mirror.live(live("voice", voice={}, forward_origin={})))
+        self.assertEqual(self.api.send_text.call_args.args[0],
+                         "Friend\n↪ Forwarded\nMedia unavailable. Check the original chat.")
+        self.api.send_media.assert_not_called()
+        self.api.download.assert_not_called()
+
     def test_ignore_other_chats_protected_events_and_unverified_connections(self):
         for update in ({"message": live()["business_message"]}, live("photo"),
                        live("document"), live(has_protected_content=True),

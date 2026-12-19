@@ -195,6 +195,57 @@ class ButtonTests(unittest.TestCase):
         self.cloud.translate.assert_not_called()
         self.context.remember.assert_not_called()
 
+    def test_forwarded_text_labels_exclude_origin_from_posts_cloud_and_context(self):
+        self.mirror.contact_name = "Олена"
+        event = live(text="Привіт", forward_origin={"type": "hidden_user",
+                                                    "sender_user_name": "Private source"})
+        self.assertTrue(self.ctrl.handle(event))
+        self.assertFalse(self.ctrl.handle(event))
+        self.assertEqual(self.api.send_text.call_args.args[0], "Олена\n↪ Forwarded\nLocal\nПривіт")
+        self.offline.assert_called_once_with("Привіт")
+        self.assertTrue(self.ctrl.handle(live(12, who=23, text="Hello", forwarded_from_id="user99")))
+        self.assertEqual(self.api.send_text.call_args.args[0], "You\n↪ Forwarded\nHello")
+        self.assertEqual(self.api.send_text.call_count, 2)
+        self.cloud.translate.assert_not_called()
+        self.context.remember.assert_not_called()
+        self.context.previous.assert_not_called()
+
+    def test_reply_and_bot_attribution_do_not_inherit_forwarded_label(self):
+        parent = {"message_id": 300, "forward_origin": {"type": "user"}}
+        for mid, attribution in enumerate(({"reply_to_message": parent}, {"via_bot": {}}), 11):
+            self.assertTrue(self.ctrl.handle(live(mid, text="Hello", **attribution)))
+            self.assertEqual(self.api.send_text.call_args.args[0], "Friend\nHello")
+
+    def test_forwarded_live_media_without_saved_name_or_caption(self):
+        self.mirror.speech.translate.return_value = ""
+        self.assertTrue(self.ctrl.handle(live(video_note={"file_id": "clip"}, forward_origin={})))
+        self.api.send_text.assert_called_once()
+        self.assertEqual(self.api.send_text.call_args.args[0], "Friend\n↪ Forwarded")
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 100)
+
+    def test_forwarded_photos_and_their_captions_are_skipped(self):
+        for mid, markers in enumerate(({"forward_sender_name": "Anonymous"},
+                                       {"forwarded_from_id": "user99"}), 11):
+            self.assertFalse(self.ctrl.handle(live(mid, photo=PHOTO, caption="Привіт", **markers)))
+        self.api.send_media.assert_not_called()
+        self.api.send_text.assert_not_called()
+        self.api.download.assert_not_called()
+        self.offline.assert_not_called()
+        self.cloud.translate.assert_not_called()
+        self.cloud.photo.assert_not_called()
+        self.local.photo.assert_not_called()
+        self.context.remember.assert_not_called()
+
+    def test_expiring_forwarded_photo_keeps_only_the_existing_notice(self):
+        self.ctrl.handle(live(photo=PHOTO, ttl_seconds=5, caption="Private", forward_origin={}))
+        self.assertIn("self-destructing photo", self.api.send_text.call_args.args[0])
+        self.assertNotIn("Forwarded", self.api.send_text.call_args.args[0])
+        self.assertNotIn("Private", self.api.send_text.call_args.args[0])
+        self.api.send_media.assert_not_called()
+        self.api.download.assert_not_called()
+        self.offline.assert_not_called()
+        self.cloud.translate.assert_not_called()
+
     def test_private_commands_cannot_be_used_by_other_senders(self):
         for event in (command("/offline", **{"from": {"id": 99}}),
                       command("/settings", forward_origin={}),

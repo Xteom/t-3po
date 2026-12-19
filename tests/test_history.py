@@ -67,6 +67,22 @@ class HistoryPreview(unittest.TestCase):
         self.assertNotIn("reply to #1", out)
         self.assertNotIn("channel500", out)
 
+    def test_forwarded_preview_shows_marker_below_sender_and_omits_source(self):
+        self.export(message(1, "Доброго ранку!", forwarded_from="Example Source"),
+                    message(2, "A caption", sender="user42", photo="test.jpg",
+                            forwarded_from_id="channel400"),
+                    message(3, "Reply", reply_to_message_id=1, via_bot="Example Bot"),
+                    message(4, "Hidden", forwarded_from="Example Source", photo="gone.jpg",
+                            self_destruct_period_seconds=1))
+        out = self.run_preview()
+        self.assertIn("Friend · 2024-01-01 00:00 UTC\n    ↪ Forwarded\n    Доброго ранку!", out)
+        self.assertIn("You · 2024-01-01 00:00 UTC\n    ↪ Forwarded\n    [Photo]\n    A caption", out)
+        self.assertIn("reply to #1\n    Reply", out)
+        self.assertEqual(out.count("↪ Forwarded"), 2)
+        for private in ("Example Source", "channel400", "Example Bot", "Hidden"):
+            self.assertNotIn(private, out)
+        self.translate.assert_called_once_with("Доброго ранку!")
+
     def test_two_sides_in_order_with_labels_rich_caption_and_reply(self):
         self.export(message(99, "See you!", sender="user567891", reply_to_message_id=77),
                     message(77, ["Доброго ", {"type": "bold", "text": "ранку!"}], photo="hide.jpg"),

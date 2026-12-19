@@ -4,6 +4,6 @@ Show **↪ Forwarded** on a line below the sender, before any translation or ori
 
 Recognize forwarding metadata on the message itself in [Telegram Desktop exports](https://core.telegram.org/import-export#message) and [live messages](https://core.telegram.org/bots/api#message). Retain only a flag for rendering. A reply to a forward, a bot attribution or a copied message without a forwarding marker gets no label.
 
-Apply the label to future history previews, imports, media replay and live copies. Keep the existing exclusions for protected and disappearing content. Forwarded text stays out of Codex and translation context. For a forwarded live photo, show a private text notice directing the owner to the original chat. Do not download the photo or offer a recognition button. Keep ordinary photo handling unchanged.
+Apply the label to future history previews, imports, media replay and live copies. Keep the existing exclusions for protected and disappearing content. Forwarded text stays out of Codex and translation context. Continue skipping forwarded live photos, including their captions and buttons. Telegram's source categories cannot reliably distinguish news from personal photos. Keep ordinary photo handling unchanged.
 
 Leave completed posts untouched. Resume an interrupted post using its previous format only when its recorded checksum matches. Test both directions, captions, anonymous sources, replies, privacy exclusions and duplicate prevention using fictional messages and a fake Telegram connection.

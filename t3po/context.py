@@ -8,6 +8,8 @@ import sqlite3
 import stat
 import time
 
+from .forwarding import is_forwarded
+
 
 def _system_key() -> bytes:
     import keyring
@@ -83,7 +85,7 @@ def disappearing(msg: dict) -> bool:
 
 def restricted(msg):
     if (msg.get("has_protected_content") or any(k in msg for k in _EXCLUDED)
-            or any(k.startswith("forward_") for k in msg)):
+            or is_forwarded(msg) or any(k.startswith("forward_") for k in msg)):
         return True
     return any("ephemeral_message_id" in item or any(item.get(k) for k in _TIMERS)
                for item in _parts(msg))

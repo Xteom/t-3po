@@ -263,12 +263,10 @@ class Controls:
 
     def _render(self, msg, queued):
         contact = msg["from"]["id"] == self.friend
-        title = (self.mirror.contact_name or "Friend") if contact else "You"
         source = msg.get("text") or msg.get("caption")
         if not isinstance(source, str) or not source.strip():
-            # Round videos need a separate label post. Preserve the existing
-            # behavior for a chat that has no saved contact label.
-            return title if self.mirror.contact_name or "photo" in msg else ""
+            return self.mirror.live_title(msg, include_sender="photo" in msg)
+        title = self.mirror.live_title(msg, include_sender=True)
         eligible = (self.text and not queued and not self.cache_failed and type(msg.get("date")) is int
                     and self.text_since <= msg["date"] <= time.time() + 30
                     and not restricted(msg) and msg["from"].get("is_bot") is False)

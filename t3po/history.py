@@ -11,6 +11,7 @@ from tools.inspect_export import (
     unprotected_messages,
 )
 from .archive import Archive
+from .forwarding import FORWARDED, is_forwarded
 
 
 class PreviewError(Exception):
@@ -29,6 +30,7 @@ class Entry:
     kind: str | None
     ref: str | None
     notice: bool
+    forwarded: bool = False
 
     def heading(self, contact_name=None) -> str:
         sender = (contact_name or "Friend") if self.friend else "You"
@@ -88,7 +90,8 @@ def timeline(chat: dict, *, owner=None, friend=None) -> list[Entry]:
         kind, ref, label = (None, None, notice) if notice else _attachment(item)
         entries.append(Entry(original, date, sender == friend_id, "reply_to_message_id" in item,
                              export_reply_id(item, chat["id"]), label, text, kind,
-                             ref if isinstance(ref, str) else None, bool(notice)))
+                             ref if isinstance(ref, str) else None, bool(notice),
+                             not notice and is_forwarded(item)))
     return sorted(entries, key=lambda entry: (entry.date, entry.original))
 
 
@@ -124,6 +127,8 @@ def sample(entries, translate, start=1, limit=5):
             parent = positions.get(entry.parent)
             header += f" · reply to #{parent}" if parent and parent < number else " · reply unavailable"
         lines.append("\n" + header)
+        if entry.forwarded:
+            lines.append("    " + FORWARDED)
         if entry.label or not entry.text:
             lines.append("    " + (entry.label or "[Unsupported message]"))
         if entry.text:

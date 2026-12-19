@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -134,3 +135,48 @@ class CommandTests(unittest.TestCase):
         self.bootstrap.bot_id.side_effect = TelegramError("9:fictional")
         self.assertEqual(self.call("pair"), 2)
         self.assertNotIn("9:fictional", self.out.getvalue())
+
+    def test_codex_first_use_and_queued_callbacks(self):
+        self.pair()
+        self.owner.connection.return_value = {"id": "c", "user": {"id": 23},
+                                              "is_enabled": True, "user_chat_id": 23}
+        self.owner.updates.side_effect = [
+            [{"update_id": 10, "callback_query": {"id": "old", "data": "photo:read",
+              "from": {"id": 23, "is_bot": False}, "message": {"message_id": 3, "date": 412,
+              "chat": {"type": "private", "id": 23}, "from": {"id": 9, "is_bot": True}}}}],
+            [{"update_id": 11, "business_message": {"chat": {"type": "private", "id": 45},
+              "message_id": 12, "from": {"id": 45, "is_bot": False}, "business_connection_id": "c",
+              "date": int(time.time()) + 1, "text": "Привіт"}}], KeyboardInterrupt]
+        with patch("t3po.codex.Codex") as backend:
+            backend.return_value.translate.return_value = "Hello"
+            self.assertEqual(self.call("listen", "--friend-id", "45", "--consent", "--codex"), 0)
+        self.owner.download.assert_not_called()
+        self.owner.answer_callback.assert_called_once()
+        backend.return_value.photo.assert_not_called()
+        backend.return_value.translate.assert_called_once_with("Привіт", [])
+        self.assertIn("Hello", self.owner.send_text.call_args.args[0])
+        self.assertNotIn("Привіт", self.out.getvalue())
+
+    def test_uncertain_settings_response_does_not_replay_command(self):
+        self.pair()
+        self.owner.updates.side_effect = [[], [{"update_id": 15, "message": {
+            "message_id": 45, "from": {"id": 23, "is_bot": False}, "date": 100,
+            "chat": {"id": 23, "type": "private"}, "text": "/settings"}}], KeyboardInterrupt]
+        self.owner.send_text.side_effect = TelegramError("uncertain")
+        with patch("t3po.__main__.time.sleep"):
+            self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 0)
+        self.owner.updates.assert_called_with(16)
+
+    def test_offline_clear_scoped_context_no_credentials_or_network(self):
+        self.pair()
+        self.owner.reset_mock()
+        from t3po.state import database
+        with database(self.root) as db:
+            db.execute("CREATE TABLE selected_chat (bot,owner,friend)")
+            with db:
+                db.execute("INSERT INTO selected_chat VALUES (9,23,45)")
+        with patch("t3po.context.Context.clear") as clear:
+            self.assertEqual(self.call("clear-context"), 0)
+            clear.assert_called_once()
+        self.owner.updates.assert_not_called()
+        self.owner.send_text.assert_not_called()

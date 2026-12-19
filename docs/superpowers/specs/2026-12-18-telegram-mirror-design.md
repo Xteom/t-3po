@@ -2,7 +2,7 @@
 
 The owner reads and replies in a private chat with T-3PO. Their friend keeps using the existing chat. Her Ukrainian messages stay there, and the owner's replies reach her in English. Only the owner writes replies. Translation never authors a response.
 
-**Implementation status.** The [setup guide](../../../README.md) covers offline checking, local text, speech and photo text translation, private pairing and chronological import from a single ZIP or JSON export. Live operation currently receives video and voice only. Sending messages to the friend remains disabled.
+**Implementation status.** The [setup guide](../../../README.md) covers offline checking, local text, speech and photo text translation, private pairing and chronological import from a single ZIP or JSON export. Live operation now includes messages and on-demand photo translation. See the [photo controls](2026-12-18-photo-button-design.md) and [live text design](2026-12-18-live-translation-design.md). Sending messages to the friend remains disabled.
 
 ## 1. Import before enabling live replies
 
@@ -40,7 +40,7 @@ After import, the owner enables [Secretary Mode and Chat Automation](https://cor
 | --- | --- |
 | Telegram identifies self-destructing media | Send one private text notice as described above. This rule takes priority over ordinary translation. |
 | An ordinary video or voice note arrives | Mirror the original and attach English text for Ukrainian speech as described above. |
-| Friend sends text or a photo | Mirror the English translation, preserving tone and recent context. Include the original media, translate visible text and captions, and briefly explain images when useful. |
+| Friend sends text or a photo | Mirror the English translation, preserving tone and recent context. Include the original media, translate captions, and read image text only after the owner taps its button. |
 | Owner writes directly in the original chat | Mirror their English unchanged when Telegram supplies the update. Suppress echoes of messages already sent through T-3PO. |
 | Owner sends a new message in the private mirror after enabling live delivery | Deliver once in English through the verified connection to the selected friend. Never route setup commands, bot posts or replay records to the friend. |
 | Either person replies to a message | Resolve the other side using the stored mapping. Use a native reply. Reject an unresolved outgoing reply with a private explanation. Verify historical ID compatibility in a test conversation before enabling replies to imported messages. |

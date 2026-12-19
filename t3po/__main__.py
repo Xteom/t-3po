@@ -1,6 +1,7 @@
 """Check one Telegram export offline and import it into your private bot chat."""
 
 import argparse
+from contextlib import closing
 import os
 from pathlib import Path
 import secrets
@@ -48,30 +49,72 @@ def options(argv):
     sample.add_argument("--start", type=int, default=1, help="First eligible message number (default 1)")
     sample.add_argument("--limit", type=int, default=5, help="Number to preview, from 1 to 20 (default 5)")
     commands.add_parser("pair", help="Verify the private destination using a one-time bot command")
-    live = commands.add_parser("listen", help="Receive media from one connected chat until Ctrl+C")
+    commands.add_parser("clear-context", help="Clear the paired conversation's saved text context offline")
+    live = commands.add_parser("listen", help="Mirror one connected conversation and handle private buttons")
+    live.add_argument("--codex", action="store_true",
+                      help="First use only, confirm both participants agree to send live text, context "
+                           "and individually selected photos to OpenAI. Later use /settings.")
+    live.add_argument("--remember-context", action="store_true",
+                      help="Keep encrypted context across restarts when a secure OS keyring is available")
+    live.add_argument("--recent", type=int, choices=range(0, 31), default=10, metavar="0-30")
+    live.add_argument("--reply-radius", type=int, choices=range(0, 11), default=3, metavar="0-10")
+    live.add_argument("--retention-days", type=int, choices=range(1, 31), default=30, metavar="1-30")
+    live.add_argument("--context-limit", type=int, choices=range(1, 2001), default=2000, metavar="1-2000")
     history = commands.add_parser("replay-media", help="Post one unprocessed exported clip unless --all is set")
     history.add_argument("export", type=Path, help="Single-chat result.json")
     history.add_argument("--all", action="store_true", help="Replay all remaining eligible media")
     for sub in (live, history):
         sub.add_argument("--friend-id", required=True, type=int, help="Numeric ID of the selected private chat")
-        sub.add_argument("--consent", action="store_true", help="Confirm permission to mirror and translate this media")
+        sub.add_argument("--consent", action="store_true", help="Confirm permission to mirror and translate this conversation")
     return parser.parse_args(argv)
 
 
-def listen(mirror, api):
-    print("Listening for media. Press Ctrl+C to stop.", flush=True)
+def listen(controls, api):
+    print("Listening. Open /settings in your private bot chat. Press Ctrl+C to stop.", flush=True)
     offset = None
+    queued = True
+    purge_at = time.monotonic() + 600
     while True:
         try:
-            for update in api.updates(offset):
-                mirror.live(update)
+            if time.monotonic() >= purge_at:
+                controls.cache("purge")
+                purge_at = time.monotonic() + 600
+            # getUpdates returns up to 100 updates by default. Drain all batches that
+            # predate startup without treating old taps as fresh cloud authorization.
+            updates = api.updates(offset, timeout=0) if queued else api.updates(offset)
+            for update in updates:
+                if "callback_query" in update or "message" in update:
+                    # Never replay a private action after an uncertain send or an expired tap.
+                    offset = update["update_id"] + 1
+                controls.handle(update, queued=queued)
                 offset = update["update_id"] + 1
+            if len(updates) < 100:
+                queued = False
         except TelegramRateLimit as rejected:
             time.sleep(rejected.retry_after)
         except TelegramError:
             print("Telegram request failed. Check the mirror. Unconfirmed posts will be skipped.",
                   file=sys.stderr)
             time.sleep(5)
+
+
+def _start_listener(args, mirror, api, translate):
+    from .codex import Codex
+    from .context import Context
+    from .controls import Controls
+    from .vision import PhotoText
+
+    with closing(Context(PRIVATE, mirror.scope, persist=args.remember_context,
+                         recent=args.recent, reply_radius=args.reply_radius,
+                         retention_days=args.retention_days, max_messages=args.context_limit)) as context:
+        controls = Controls(mirror, codex=Codex(), local_photo=PhotoText(MODELS / "ocr", translate),
+                            local_text=translate, context=context, text=args.codex, photos=args.codex)
+        if args.remember_context and not context.persistent:
+            print("Encrypted context unavailable. Using memory for this session.", file=sys.stderr)
+        text = "Codex Low" if controls.text else "offline"
+        photo = "Codex Low" if controls.photos else "offline"
+        print(f"Text and captions use {text}. Photos use {photo} only after a button tap.")
+        listen(controls, api)
 
 
 def run(args):
@@ -82,6 +125,18 @@ def run(args):
     if args.command not in ("check", "preview", "preview-chat"):
         if (MODELS.parent / "mirror.sqlite3").exists() and not (PRIVATE / "mirror.sqlite3").exists():
             raise SetupError("Move the existing pairing database to the private data directory first. See README.")
+    if args.command == "clear-context":
+        from .context import Context
+        with database(PRIVATE) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='selected_chat'").fetchone():
+                raise SetupError("No conversation has been selected yet.")
+            scopes = db.execute("SELECT bot,owner,friend FROM selected_chat").fetchall()
+            if len(scopes) != 1:
+                raise SetupError("Use /forget in the intended private bot chat to clear one conversation.")
+            with closing(Context(PRIVATE, scopes[0])) as context:
+                context.clear()
+            print("Cleared this conversation's local context. Pairing and delivery records were kept.")
+        return
     if args.command == "contact":
         from .setup import run_contact
         run_contact(args.export, PRIVATE)
@@ -97,7 +152,8 @@ def run(args):
         print(preview_chat(args.export, translate, args.start, args.limit))
         return
     model = os.environ.get("T3PO_MODEL", str(MODELS / "medium"))
-    speech = UkrainianSpeech(model, translator=UkrainianEnglish(MODELS / "uk-en"))
+    translate = UkrainianEnglish(MODELS / "uk-en")
+    speech = UkrainianSpeech(model, translator=translate)
     if args.command == "preview":
         if not args.clip.is_file() or args.clip.stat().st_size > 50 * 1024 * 1024:
             raise SetupError("Choose a local media file up to 50 MB.")
@@ -130,7 +186,7 @@ def run(args):
             print("Some earlier deliveries are unconfirmed. Check your private chat. "
                   "They will not be replayed automatically.", file=sys.stderr)
         if args.command == "listen":
-            listen(mirror, api)
+            _start_listener(args, mirror, api, translate)
         else:
             count = mirror.replay(args.export, limit=None if args.all else 1)
             print(f"New media records processed in the private mirror: {count}.")

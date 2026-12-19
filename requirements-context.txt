@@ -1,0 +1,3 @@
+# Optional encrypted local context using the system credential store.
+cryptography==51.0.1
+keyring==25.7.0

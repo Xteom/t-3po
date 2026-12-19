@@ -1,5 +1,6 @@
 """End-to-end history tests with an entirely fictional source and destination."""
 
+from hashlib import sha256
 import sqlite3
 import unittest
 from unittest.mock import Mock, patch
@@ -89,7 +90,7 @@ class ImportTest(unittest.TestCase):
         s.read.assert_not_called()
         s.size.assert_not_called()
 
-    def test_media_first_with_caption_photo_ocr_speech_and_sticker_labels(self):
+    def test_media_first_with_caption_no_photo_ocr_speech_and_sticker_labels(self):
         s = source(msg(1, "фото", photo="photos/p.jpg"),
                    msg(2, "My note", 23, file="v.mp4", media_type="video_message", reply_to_message_id=1),
                    msg(3, file="s.webp", media_type="sticker"),
@@ -103,16 +104,85 @@ class ImportTest(unittest.TestCase):
                          ["photo", "video_note", "sticker", "voice"])
         self.assertIn("How are you?", self.posts[0][1]["caption"])
         self.assertIn("фото", self.posts[0][1]["caption"])
-        self.assertIn("Street sign.", self.posts[1][0][0])
+        self.assertEqual(len(self.posts), 8)
+        self.assertNotIn("Street sign.", str(self.posts))
         self.assertEqual(self.posts[1][1]["reply_to"], 101)
-        self.assertEqual(self.posts[2][1]["reply_to"], 101)
-        self.assertIn("My note", self.posts[3][0][0])
-        self.assertIn("Fine.", self.posts[4][0][0])
-        self.assertEqual(self.posts[4][1]["reply_to"], 103)
-        self.assertIn("Friend ·", self.posts[6][0][0])
+        self.assertIn("My note", self.posts[2][0][0])
+        self.assertIn("Fine.", self.posts[3][0][0])
+        self.assertEqual(self.posts[3][1]["reply_to"], 102)
+        self.assertIn("Friend ·", self.posts[5][0][0])
         self.assertEqual(self.speech.translate.call_count, 2)
-        self.vision.translate.assert_called_once()
+        self.vision.translate.assert_not_called()
         self.assertTrue(all(kw["silent"] for _, kw in self.posts))
+
+    def test_resuming_new_photo_continuation_never_calls_reader(self):
+        s = source(msg(1, "x" * 2000, photo="a.jpg"))
+        self.api.send_text.side_effect = TelegramError("uncertain caption")
+        with self.assertRaises(TelegramError):
+            self.importer.run(s)
+        self.vision.translate.assert_not_called()
+        self.new().reconcile("absent")
+        self.api.send_text.side_effect = self.post
+        self.assertEqual(self.new().run(s), 1)
+        self.api.send_media.assert_called_once()
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[1][1]["reply_to"], 101)
+        self.assertEqual(self.posts[0][1]["caption"].count("x") + self.posts[1][0][0].count("x"), 2000)
+        self.vision.translate.assert_not_called()
+        self.assertEqual(self.new().run(s), 0)
+
+    def seed_partial_legacy_photo(self, s, photo_text, first_ocr_mirror):
+        heading = timeline(s.chat)[0].heading(None)
+        key = (9, 23, 45, 1)
+        with self.db:
+            self.db.execute("INSERT INTO media VALUES(?,?,?,?,?,0)", (*key, 101))
+            self.db.execute("INSERT INTO history_parts VALUES(?,?,?,?,?,?,?,?)",
+                            (*key, "main", 101, "photo", sha256(heading.encode()).digest()))
+            self.db.execute("INSERT INTO history_parts VALUES(?,?,?,?,?,?,?,?)",
+                            (*key, "photo:0", first_ocr_mirror, "text", sha256(photo_text.encode()).digest()))
+        self.vision.translate.return_value = photo_text.removeprefix("Image text → English\n")
+        self.api.send_text.side_effect = lambda *args, **kwargs: 103
+
+    def test_resumes_already_started_legacy_ocr_after_restart(self):
+        s = source(msg(1, photo="a.jpg"))
+        photo_text = "Image text → English\n" + "x" * 4500
+        self.seed_partial_legacy_photo(s, photo_text, 102)
+        self.assertEqual(self.new().run(s), 1)
+        self.api.send_media.assert_not_called()
+        self.vision.translate.assert_called_once_with(b"fictional clip")
+        self.api.send_text.assert_called_once_with(
+            photo_text[4096:], silent=True, reply_to=101, allow_sending_without_reply=True)
+        self.assertEqual(self.new().run(s), 0)
+
+    def test_resumes_uncertain_legacy_ocr_after_verified_absence_and_rejection(self):
+        s = source(msg(1, photo="a.jpg"))
+        photo_text = "Image text → English\nStreet sign."
+        self.seed_partial_legacy_photo(s, photo_text, None)
+        self.assertTrue(self.new().uncertain())
+        self.new().reconcile("absent")
+        self.assertFalse(self.new().uncertain())
+        self.api.send_text.side_effect = TelegramRejected(403)
+        with self.assertRaises(TelegramRejected):
+            self.new().run(s)
+        self.api.send_text.side_effect = lambda *args, **kwargs: 103
+        self.assertEqual(self.new().run(s), 1)
+        self.api.send_media.assert_not_called()
+        self.assertEqual(self.vision.translate.call_count, 2)
+        self.assertEqual(self.api.send_text.call_count, 2)
+        self.api.send_text.assert_called_with(
+            photo_text, silent=True, reply_to=101, allow_sending_without_reply=True)
+
+    def test_resuming_legacy_ocr_without_a_reader_does_not_lose_its_layout(self):
+        s = source(msg(1, photo="a.jpg"))
+        photo_text = "Image text → English\n" + "x" * 4500
+        self.seed_partial_legacy_photo(s, photo_text, None)
+        self.new().reconcile("absent")
+        importer = HistoryImporter(self.db, 9, 45, self.api, self.speech, self.translate, interval=0)
+        with self.assertRaises(SetupError):
+            importer.run(s)
+        self.api.send_media.assert_not_called()
+        self.api.send_text.assert_not_called()
+        self.assertEqual(importer.remaining(timeline(s.chat)), 1)
 
     def test_missing_and_unsupported_media_and_translation_failure_keep_text(self):
         s = source(msg(1, "Photo caption", photo="missing.jpg"), msg(2, "Unsupported", file="a.pdf"),

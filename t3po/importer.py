@@ -119,6 +119,11 @@ class HistoryImporter(MediaMirror):
                 self._unclaim(key, part)
 
     def _unclaim(self, key, part):
+        if part == "photo:0":
+            # Remember that this legacy OCR sequence must be resumed even if its first
+            # post was explicitly rejected or the owner verified that it never arrived.
+            self.db.execute("INSERT OR IGNORE INTO history_parts VALUES(?,?,?,?,?,0,'text',NULL)",
+                            (*key, "photo:legacy"))
         self.db.execute(f"DELETE FROM history_parts WHERE {_SCOPE} AND original=? AND part=?",
                         (*key, part))
         if part in ("main", None):
@@ -208,9 +213,13 @@ class HistoryImporter(MediaMirror):
             except SpeechError:
                 english = "Audio translation unavailable. You can still play the original above."
             self._extra(original, "audio", "Ukrainian → English\n" + english if english else "", posted)
-        elif entry.kind == "photo":
+        elif entry.kind == "photo" and self.db.execute(
+                f"SELECT 1 FROM history_parts WHERE {_SCOPE} AND original=? AND part GLOB 'photo:*' LIMIT 1",
+                (*self.scope, original)).fetchone():
+            if self.vision is None:
+                raise SetupError("Restore the local photo reader before finishing the interrupted OCR reply.")
             try:
-                english = self.vision.translate(data).strip() if self.vision is not None else ""
+                english = self.vision.translate(data).strip()
             except Exception:
                 english = "Image text translation unavailable."
             self._extra(original, "photo", "Image text → English\n" + english if english else "", posted)

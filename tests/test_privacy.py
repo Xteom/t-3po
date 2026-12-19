@@ -45,3 +45,9 @@ class PublicationGuard(unittest.TestCase):
         self.git("add", "link.py")
         self.assertIn("non-regular file", audit(self.root))
         self.assertNotIn("link.py", str(audit(self.root)))
+
+    def test_optional_context_requirements_allow_dependencies_only(self):
+        self.add("requirements-context.txt", b"cryptography\nkeyring\n")
+        self.assertFalse(audit(self.root))
+        self.add("requirements-context.txt", b"sk-" + b"a"*25)
+        self.assertIn("credential", audit(self.root))

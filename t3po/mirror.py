@@ -1,4 +1,4 @@
-"""Route one chat's media to its paired owner. Never send as a business account."""
+"""Route one chat's messages to its paired owner. Never send as a business account."""
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +11,7 @@ from tools.inspect_export import (
 )
 from .archive import Archive
 from .contacts import saved_label
+from .context import disappearing, restricted
 from .speech import SpeechError, UkrainianSpeech
 from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
 
@@ -60,6 +61,19 @@ def _live_kind(msg):
     if isinstance(document, dict) and str(document.get("mime_type", "")).startswith("video/"):
         return "document"
     return None
+
+
+def largest_photo(msg):
+    """Select one Telegram size. Do not fetch any image bytes."""
+    sizes = msg.get("photo")
+    if not isinstance(sizes, list):
+        return None
+    valid = [p for p in sizes if isinstance(p, dict) and isinstance(p.get("file_id"), str)
+             and p["file_id"] and all(type(p.get(k)) is int and 0 < p[k] <= 10000
+                                     for k in ("width", "height"))
+             and p["width"] * p["height"] <= 20_000_000
+             and type(p.get("file_size", 0)) is int and 0 <= p.get("file_size", 0) <= 10 * 1024 * 1024]
+    return max(valid, key=lambda p: p["width"] * p["height"], default=None)
 
 
 def _caption(item, owner, contact_name):
@@ -122,7 +136,7 @@ class MediaMirror:
         ).fetchone()
         return row[0] if row else None
 
-    def _deliver(self, item, kind, parent=None, archive=None):
+    def _deliver(self, item, kind, parent=None, archive=None, *, render=None):
         silent = archive is not None
         original = item["id"]
         key = (*self.scope, original)
@@ -140,7 +154,9 @@ class MediaMirror:
                 "INSERT OR IGNORE INTO media(bot, owner, friend, original) VALUES (?,?,?,?)", key)
         if not claimed.rowcount:
             return False
-        if not notice:
+        if render is not None and not notice:
+            caption = render()
+        if not notice and kind != "text":
             source = archive.read(item.get("file"), 50 * 1024 * 1024) if silent else item.get("file_id")
             if not source:
                 notice = "Media unavailable. Check the original chat."
@@ -148,15 +164,20 @@ class MediaMirror:
             posted = self._post(self.api.send_text, notice, silent=silent)
         else:
             reply = self._lookup(parent) if type(parent) is int else None
-            posted = self._post(self.api.send_media, kind, source, caption=caption[:1024],
-                                reply_to=reply, silent=silent)
+            if kind == "text":
+                posted = self._post(self.api.send_text, caption[:4096], reply_to=reply, silent=silent,
+                                    allow_sending_without_reply=True)
+            else:
+                posted = self._post(self.api.send_media, kind, source, caption=caption[:1024],
+                                    reply_to=reply, silent=silent)
         with self.db:
             self.db.execute("UPDATE media SET mirror=? WHERE (bot,owner,friend,original)=(?,?,?,?)",
                             (posted, *key))
         if not notice:
-            extra = caption if kind == "video_note" else caption[1024:]
+            extra = caption if kind == "video_note" else caption[4096 if kind == "text" else 1024:]
             if extra:
                 self._reply(extra, posted, silent)
+        if not notice and kind not in ("photo", "text"):
             try:
                 audio = source if silent else self.api.download(source)
                 translation = self.speech.translate(audio)
@@ -174,38 +195,71 @@ class MediaMirror:
         for start in range(0, len(text), 4096):
             self._post(self.api.send_text, text[start:start + 4096], reply_to=posted, silent=silent)
 
-    def live(self, update: dict) -> bool:
-        """Filter before any file download or speech processing."""
-        msg = update.get("business_message")
-        if not isinstance(msg, dict) or msg.get("has_protected_content"):
-            return False
-        chat = msg.get("chat", {})
+    def verified_connection(self, msg):
+        chat = msg.get("chat")
         connection_id = msg.get("business_connection_id")
-        kind = _live_kind(msg)
-        if (not kind or not connection_id or chat.get("type") != "private"
-                or chat.get("id") != self.friend or chat.get("has_protected_content")
-                or msg.get("from", {}).get("id") not in (self.friend, self.owner)
-                or type(msg.get("message_id")) is not int or msg["message_id"] <= 0):
+        if (not isinstance(connection_id, str) or not connection_id or not isinstance(chat, dict)
+                or chat.get("type") != "private" or type(chat.get("id")) is not int
+                or chat["id"] != self.friend or chat.get("has_protected_content")):
             return False
         try:
             connection = self.api.connection(connection_id)
         except ConnectionUnavailable:
             return False
-        if (connection.get("id") != connection_id or connection.get("is_enabled") is not True
-                or connection.get("user", {}).get("id") != self.owner
-                or connection.get("user_chat_id") != self.owner):
+        return (connection.get("id") == connection_id and connection.get("is_enabled") is True
+                and isinstance(connection.get("user"), dict)
+                and type(connection["user"].get("id")) is int and connection["user"]["id"] == self.owner
+                and type(connection.get("user_chat_id")) is int and connection["user_chat_id"] == self.owner)
+
+    def live(self, update: dict, *, render=None) -> bool:
+        """Verify the connection and claim a delivery before rendering any content."""
+        msg = update.get("business_message")
+        if not isinstance(msg, dict) or msg.get("has_protected_content"):
             return False
-        media = msg[kind]
-        item = {
-            "id": msg["message_id"], "type": "message", "caption": msg.get("caption", ""),
-            "file_id": media.get("file_id"),
-            "media_type": {"voice": "voice_message", "video_note": "video_message"}.get(kind, "video_file"),
-            "self_destruct_period_seconds": msg.get("self_destruct_period_seconds", 0),
-        }
-        if self.contact_name and not self_destruct_notice(item):
-            sender = self.contact_name if msg["from"]["id"] == self.friend else "You"
-            item["caption"] = sender + ("\n" + item["caption"] if item["caption"] else "")
-        return self._deliver(item, kind, msg.get("reply_to_message", {}).get("message_id"))
+        kind = _live_kind(msg)
+        if render is not None and not kind:
+            if isinstance(msg.get("photo"), list):
+                kind = "photo"
+            elif any(isinstance(msg.get(k), str) and msg[k].strip() for k in ("text", "caption")):
+                kind = "text"
+        sender = msg.get("from")
+        timer = msg.get("self_destruct_period_seconds", 0)
+        if (not kind or not isinstance(sender, dict) or sender.get("is_bot")
+                or type(sender.get("id")) is not int or sender["id"] not in (self.friend, self.owner)
+                or type(msg.get("message_id")) is not int or not 0 < msg["message_id"] < 2**63
+                or type(timer) is not int or timer < 0 or "sender_business_bot" in msg
+                or not self.verified_connection(msg)):
+            return False
+        expires = disappearing(msg)
+        # A mirrored photo loses source forwarding and timer metadata. Apply those
+        # restrictions before a copy with an interactive button can ever exist.
+        if kind == "photo" and not expires and restricted(msg):
+            return False
+        item = {"id": msg["message_id"], "type": "message",
+                "self_destruct_period_seconds": 1 if expires else timer,
+                "media_type": {"voice": "voice_message", "video_note": "video_message",
+                               "text": None, "photo": None}.get(kind, "video_file")}
+        if kind == "photo":
+            item["photo"] = True
+        if not self_destruct_notice(item):
+            if kind == "photo":
+                media = largest_photo(msg) or {}
+            else:
+                media = msg.get(kind) if kind != "text" else {}
+            item["file_id"] = media.get("file_id")
+            if render is None:
+                item["caption"] = msg.get("caption", "")
+                if self.contact_name:
+                    label = self.contact_name if sender["id"] == self.friend else "You"
+                    item["caption"] = label + ("\n" + item["caption"] if item["caption"] else "")
+        parent = msg.get("reply_to_message")
+        reply = None
+        if (isinstance(parent, dict) and "external_reply" not in msg
+                and parent.get("chat", {}).get("id", self.friend) == self.friend
+                and parent.get("business_connection_id", msg["business_connection_id"])
+                    == msg["business_connection_id"]):
+            reply = parent.get("message_id")
+        return self._deliver(item, kind, reply, render=(lambda: render(msg)) if render else None)
 
     def replay(self, path: Path, limit: int | None = None) -> int:
         """Replay only exported videos and voice notes, never text commands."""

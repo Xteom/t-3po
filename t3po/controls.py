@@ -1,0 +1,307 @@
+"""Private owner actions. Only a verified inline callback may read a photo."""
+
+from collections import OrderedDict
+import re
+import sys
+import time
+
+from .context import restricted
+from .mirror import largest_photo
+from .telegram import TelegramError
+
+_SCOPE = "(bot,owner,friend)=(?,?,?)"
+
+
+def _human(user, owner):
+    return (isinstance(user, dict) and user.get("is_bot") is False
+            and type(user.get("id")) is int and user["id"] == owner)
+
+
+def _private(msg, owner):
+    if not isinstance(msg, dict) or restricted(msg) or "business_connection_id" in msg:
+        return False
+    chat = msg.get("chat")
+    return (isinstance(chat, dict) and chat.get("type") == "private"
+            and type(chat.get("id")) is int and chat["id"] == owner
+            and not chat.get("has_protected_content") and type(msg.get("message_id")) is int
+            and 0 < msg["message_id"] < 2**63 and type(msg.get("date")) is int and msg["date"] > 0)
+
+
+class Controls:
+    """Handle commands in the private mirror separately from business updates."""
+
+    def __init__(self, mirror, *, codex, local_photo, local_text, context, text=False, photos=False):
+        self.mirror, self.api, self.db = mirror, mirror.api, mirror.db
+        self.scope = mirror.scope
+        self.bot, self.owner, self.friend = self.scope
+        self.codex, self.local_photo, self.local_text = codex, local_photo, local_text
+        self.context = context
+        self.cache_failed = False
+        self.panels = OrderedDict()
+        self.photo_prompts = OrderedDict()
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS preferences(
+                bot INTEGER, owner INTEGER, friend INTEGER, text_since INTEGER, photos INTEGER,
+                use_context INTEGER, PRIMARY KEY(bot,owner,friend))""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS photo_requests(
+                bot INTEGER, owner INTEGER, friend INTEGER, photo INTEGER, reader TEXT,
+                callback TEXT, started INTEGER, PRIMARY KEY(bot,owner,friend,photo,reader))""")
+            # Startup options set defaults once. A later /offline must survive a restart.
+            self.db.execute("INSERT OR IGNORE INTO preferences VALUES(?,?,?,?,?,1)",
+                            (*self.scope, int(time.time()) if text else 0, int(photos)))
+        since, images, window = self.db.execute(
+            f"SELECT text_since,photos,use_context FROM preferences WHERE {_SCOPE}", self.scope
+        ).fetchone()
+        self.text_since, self.photos, self.use_context = since, bool(images), bool(window)
+        self.cache("purge")
+        if self.text and not self.cache_failed:
+            self.cache("since", since)
+
+    def cache(self, method, *args):
+        try:
+            return getattr(self.context, method)(*args)
+        except Exception:
+            # Failed storage must not suppress an already claimed mirror delivery.
+            self.cache_failed = True
+            print("Context unavailable. Using offline text translation. "
+                  "Check storage before relying on context deletion.", file=sys.stderr)
+            return None
+
+    @property
+    def text(self):
+        return bool(self.text_since)
+
+    def _save(self):
+        with self.db:
+            self.db.execute(f"UPDATE preferences SET text_since=?,photos=?,use_context=? WHERE {_SCOPE}",
+                            (self.text_since, self.photos, self.use_context, *self.scope))
+        self.panels.clear()
+
+    def _post(self, text, **options):
+        return self.mirror._post(self.api.send_text, text, **options)
+
+    def _bot_post(self, msg):
+        if not _private(msg, self.owner):
+            return False
+        user = msg.get("from")
+        return (isinstance(user, dict) and user.get("is_bot") is True
+                and type(user.get("id")) is int and user["id"] == self.bot)
+
+    def _photo(self, msg):
+        if not self._bot_post(msg):
+            return None
+        photo = largest_photo(msg)
+        if photo and self.db.execute(
+                f"SELECT 1 FROM media WHERE {_SCOPE} AND mirror=? AND done=1",
+                (*self.scope, msg["message_id"])).fetchone():
+            return msg["message_id"], photo["file_id"]
+        return None
+
+    def _panel(self, text, buttons):
+        mid = self._post(text, buttons=buttons)
+        self.panels[mid] = {data for row in buttons for _, data in row}
+        if len(self.panels) > 12:
+            self.panels.popitem(last=False)
+
+    def _settings(self):
+        def label(enabled):
+            return "Codex · Luna Low" if enabled else "Offline"
+
+        cache = "encrypted on this device" if self.context.persistent else "in memory until restart"
+        if not self.use_context or not self.text:
+            cache = "off"
+        if self.cache_failed:
+            cache = "unavailable · text is offline"
+
+        def choice(name, active):
+            return [("✓ Offline" if not active else "Offline", name + ":offline"),
+                    ("✓ Codex" if active else "Codex", name + ":codex")]
+
+        self._panel(f"T-3PO settings\n\n1 · Text and captions — {label(self.text)}\n"
+                    f"2 · Photos — {label(self.photos)}, only on a button tap\n"
+                    f"3 · Text context — {cache}\n\n"
+                    "Voice and video stay local. Codex uses your ChatGPT allowance. "
+                    "Reply to a photo with /ocr to request a button.",
+                    [[("Text · " + title, data) for title, data in choice("text", self.text)],
+                     [("Photos · " + title, data) for title, data in choice("photo", self.photos)],
+                     [("Turn context off" if self.use_context else "Turn context on", "context:toggle"),
+                      ("Clear context", "context:forget")],
+                     [("Use offline only", "all:offline")]])
+
+    def _change(self, action):
+        if action == "text:codex" and not self.text:
+            self._panel("Enable automatic text translation with Luna Low? OpenAI will receive new "
+                        "Ukrainian texts and captions and, when context is on, excerpts from both "
+                        "people including nearby replies. Context can last up to 30 days or 2,000 "
+                        "messages. Confirm only if both people agree.",
+                        [[("Both agree · enable text", "text:agree"), ("Cancel", "cancel")]])
+            return
+        if action == "photo:codex" and not self.photos:
+            self._panel("Enable Codex for photos? Only tapping Read & translate sends the selected "
+                        "whole photo to OpenAI. Faces and private details may be visible. Confirm "
+                        "only if both people agree.",
+                        [[("Both agree · enable photos", "photo:agree"), ("Cancel", "cancel")]])
+            return
+        if action == "context:forget":
+            self._panel("Clear this chat’s translation context? Your mirror and pairing stay intact.",
+                        [[("Clear context", "context:clear"), ("Cancel", "cancel")]])
+            return
+        if action in ("text:offline", "all:offline"):
+            self.text_since = 0
+        if action in ("photo:offline", "all:offline"):
+            self.photos = False
+        if action == "text:agree":
+            self.text_since = int(time.time())
+            self.cache("since", self.text_since)
+        if action == "photo:agree":
+            self.photos = True
+        if action == "context:toggle":
+            self.use_context = not self.use_context
+        self._save()
+        if action in ("context:clear", "text:offline", "all:offline") or not self.use_context:
+            self.cache("clear")
+        self._settings()
+
+    def _offer(self, photo, *, offline=False):
+        target, _ = photo
+        action = "photo:local" if offline else "photo:old"
+        text = ("Codex is unavailable. Try this photo offline?" if offline else
+                "Tap below to read this photo using " + ("Codex." if self.photos else "offline OCR."))
+        label = "Read offline" if offline else "🔍 Read & translate"
+        mid = self._post(text, reply_to=target, buttons=[[(label, action)]])
+        self.photo_prompts[mid] = (action, photo, self.photos)
+        if len(self.photo_prompts) > 32:
+            self.photo_prompts.popitem(last=False)
+
+    def _command(self, msg, queued):
+        if not _private(msg, self.owner) or not _human(msg.get("from"), self.owner):
+            return False
+        command = msg.get("text")
+        if command == "/offline":
+            self._change("all:offline")
+        elif queued:
+            return False
+        elif command in ("/settings", "/status"):
+            self._settings()
+        elif command == "/codex":
+            self._change("text:codex")
+        elif command == "/forget":
+            self._change("context:forget")
+        elif command in ("/ocr", "🔍"):
+            photo = self._photo(msg.get("reply_to_message"))
+            if photo:
+                self._offer(photo)
+            else:
+                self._post("Reply with /ocr to a photo I copied to this private chat.")
+        else:
+            return False
+        return True
+
+    def _callback(self, query, queued):
+        mid, data, key = query.get("message"), query.get("data"), query.get("id")
+        if (not _human(query.get("from"), self.owner) or not self._bot_post(mid)
+                or not isinstance(key, str) or not key or len(key) > 128
+                or not isinstance(data, str) or "inline_message_id" in query):
+            return False
+        if queued:
+            self.api.answer_callback(key, "Please tap again now that the listener is online.")
+            return False
+        number = mid["message_id"]
+        if data in self.panels.get(number, ()):
+            self.api.answer_callback(key, "Settings")
+            self.panels.pop(number)
+            self._change(data)
+            return True
+        photo = None
+        if data == "photo:read":
+            photo = self._photo(mid)
+        elif number in self.photo_prompts:
+            action, pending, previous = self.photo_prompts[number]
+            if action == data and (previous == self.photos or data == "photo:local"):
+                photo = pending
+                self.photo_prompts.pop(number)
+        if not photo:
+            self.api.answer_callback(key, "Expired. Use /settings or reply to a photo with /ocr.")
+            return False
+        return self._scan(key, photo, self.photos and data != "photo:local")
+
+    def _scan(self, key, photo, cloud):
+        target, file_id = photo
+        mode = "Codex" if cloud else "offline OCR"
+        now = int(time.time())
+        with self.db:
+            self.db.execute("DELETE FROM photo_requests WHERE started<?", (now - 86400,))
+            claimed = self.db.execute("""INSERT INTO photo_requests VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(bot,owner,friend,photo,reader) DO UPDATE SET
+                callback=excluded.callback,started=excluded.started
+                WHERE photo_requests.callback<>excluded.callback
+                AND photo_requests.started<=excluded.started-15""",
+                (*self.scope, target, mode, key, now))
+        if not claimed.rowcount:
+            self.api.answer_callback(key, "Already requested. Please wait a moment.")
+            return False
+        # Telegram rejects expired queries. Do not start work unless it acknowledges this tap.
+        self.api.answer_callback(key, "Reading with " + mode + "…")
+        try:
+            image = self.api.download(file_id)
+        except TelegramError:
+            self._post("Photo unavailable. Check the original chat.", reply_to=target)
+            return False
+        try:
+            original, english = (self.codex if cloud else self.local_photo).photo(image)
+        except Exception:
+            if cloud:
+                self._offer(photo, offline=True)
+            else:
+                self._post("Offline photo recognition is unavailable.", reply_to=target)
+            return False
+        result = "Original\n" + original if original else "I couldn't find readable text in this photo."
+        if original and english and original != english:
+            result += "\n\nEnglish\n" + english
+        self.mirror._reply(result, target, False)
+        return True
+
+    def _render(self, msg, queued):
+        contact = msg["from"]["id"] == self.friend
+        title = (self.mirror.contact_name or "Friend") if contact else "You"
+        source = msg.get("text") or msg.get("caption")
+        if not isinstance(source, str) or not source.strip():
+            # Round videos need a separate label post. Preserve the existing
+            # behavior for a chat that has no saved contact label.
+            return title if self.mirror.contact_name or "photo" in msg else ""
+        eligible = (self.text and not queued and not self.cache_failed and type(msg.get("date")) is int
+                    and self.text_since <= msg["date"] <= time.time() + 30
+                    and not restricted(msg) and msg["from"].get("is_bot") is False)
+        needs_english = contact and re.search("[А-Яа-яІіЇїЄєҐґ]", source)
+        english = ""
+        if eligible:
+            try:
+                if needs_english:
+                    previous = self.cache("previous", msg) if self.use_context else []
+                    if previous is not None:
+                        english = self.codex.translate(source, previous).strip()
+            except Exception:
+                english = ""
+            if self.use_context and not self.cache_failed:
+                self.cache("remember", msg)
+        if needs_english and not english:
+            try:
+                english = self.local_text(source).strip()
+            except Exception:
+                pass
+            english = english or "[Text translation unavailable]"
+        return "\n".join(part for part in (title, english, source) if part)
+
+    def handle(self, update, *, queued=False):
+        if "message" in update:
+            return self._command(update["message"], queued)
+        if isinstance(update.get("callback_query"), dict):
+            return self._callback(update["callback_query"], queued)
+        for name in ("edited_business_message", "deleted_business_messages"):
+            event = update.get(name)
+            if isinstance(event, dict) and self.mirror.verified_connection(event):
+                ids = event.get("message_ids", [event.get("message_id")])
+                if isinstance(ids, list):
+                    self.cache("discard", event["business_connection_id"], ids)
+                return False
+        return self.mirror.live(update, render=lambda msg: self._render(msg, queued))

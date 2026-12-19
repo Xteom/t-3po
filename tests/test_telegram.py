@@ -11,6 +11,7 @@ API = f"https://api.telegram.org/bot{TOKEN}/"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}/"
 OWNER = 1234
 SENT = {"chat": {"id": OWNER, "type": "private"}, "message_id": 37}
+PHOTO_KEYBOARD = {"inline_keyboard": [[{"text": "🔍 Read & translate", "callback_data": "photo:read"}]]}
 
 
 def response(result=None, *, status=200, body=None):
@@ -82,10 +83,12 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(bot.updates(None), [])
         self.assertEqual(self.check_post("getUpdates")["json"], {
             "timeout": 25,
-            "allowed_updates": ["message", "business_message", "business_connection"],
+            "allowed_updates": ["message", "business_message", "business_connection",
+                                "callback_query", "edited_business_message", "deleted_business_messages"],
         })
         for method, args in [(bot.send_text, ("test",)), (bot.send_media, ("voice", "id")),
-                             (bot.download, ("id",)), (bot.connection, ("connection",))]:
+                             (bot.download, ("id",)), (bot.connection, ("connection",)),
+                             (bot.answer_callback, ("id", "Reading…"))]:
             with self.subTest(method=method.__name__), self.assertRaises(TelegramError):
                 method(*args)
         self.assertEqual(self.session.post.call_count, 2)
@@ -103,12 +106,19 @@ class TelegramTests(unittest.TestCase):
                 Telegram(TOKEN, owner, session=self.session)
 
     def test_polls_with_offset_and_longer_read_timeout(self):
-        updates = [{"update_id": 324, "business_message": {}}]
+        updates = [{"update_id": 324, "business_message": {}},
+                   {"update_id": 325, "callback_query": {}},
+                   {"update_id": 326, "edited_business_message": {}},
+                   {"update_id": 327, "deleted_business_messages": {}}]
         self.session.post.return_value = response(updates)
         self.assertEqual(self.bot.updates(323, timeout=40), updates)
         request = self.check_post("getUpdates")
         self.assertEqual(request["json"]["offset"], 323)
         self.assertEqual(request["json"]["timeout"], 40)
+        self.assertEqual(set(request["json"]["allowed_updates"]), {
+            "message", "business_message", "business_connection", "callback_query",
+            "edited_business_message", "deleted_business_messages",
+        })
         self.assertGreater(request["timeout"][1], 40)
         for timeout in (-1, 86400, True):
             with self.subTest(timeout=timeout), self.assertRaises(TelegramError):
@@ -231,6 +241,50 @@ class TelegramTests(unittest.TestCase):
             "reply_parameters": {"message_id": 21},
         })
 
+    def test_text_accepts_callback_buttons_only(self):
+        self.session.post.return_value = response(SENT)
+        self.assertEqual(self.bot.send_text(
+            "Choose", buttons=[[("Offline", "text:offline")], [("Codex", "text:codex")]]), 37)
+        self.assertEqual(self.check_post("sendMessage")["json"], {
+            "chat_id": OWNER, "text": "Choose", "disable_notification": False,
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": [
+                [{"text": "Offline", "callback_data": "text:offline"}],
+                [{"text": "Codex", "callback_data": "text:codex"}],
+            ]},
+        })
+
+    def test_rejects_invalid_callback_buttons_before_sending(self):
+        for buttons in (
+            {"inline_keyboard": [[{"text": "URL", "url": "https://example.org"}]]},
+            [[{"text": "URL", "url": "https://example.org"}]], [["ab"]],
+            [[("Text", "")]], [[("", "id")]], [[("Text", 123)]],
+            [[("Text", "😺" * 17)]], [[("Text", "\ud800")]],
+        ):
+            with self.subTest(buttons=buttons), self.assertRaises(TelegramError):
+                self.bot.send_text("Choose", buttons=buttons)
+        self.session.post.assert_not_called()
+
+    def test_acknowledges_callback_without_a_destination(self):
+        self.session.post.return_value = response(True)
+        self.assertIsNone(self.bot.answer_callback("id", "Reading…"))
+        self.assertEqual(self.check_post("answerCallbackQuery")["json"], {
+            "callback_query_id": "id", "text": "Reading…",
+        })
+        for result in (False, 1, None):
+            self.session.post.return_value = response(result)
+            with self.subTest(result=result), self.assertRaises(TelegramError):
+                self.bot.answer_callback("id", "Reading…")
+        self.assertEqual(self.session.post.call_count, 4)
+
+    def test_rejects_invalid_callback_answers_and_destination_overrides(self):
+        for query, text in (("", "Text"), (None, "Text"), ("id", {}), ("id", "x" * 201)):
+            with self.subTest(query=query, text=text), self.assertRaises(TelegramError):
+                self.bot.answer_callback(query, text)
+        with self.assertRaises(TelegramError):
+            self.bot._post("answerCallbackQuery", {"callback_query_id": "id", "text": "Reading…", "chat_id": OWNER})
+        self.session.post.assert_not_called()
+
     def test_history_text_can_survive_a_deleted_parent_without_resending(self):
         self.session.post.return_value = response(SENT)
         text = "/start https://example.org"
@@ -273,10 +327,14 @@ class TelegramTests(unittest.TestCase):
                 expected = {"chat_id": OWNER, "disable_notification": False}
                 if kind not in ("video_note", "sticker"):
                     expected["caption"] = "abc"
+                if kind == "photo":
+                    expected["reply_markup"] = PHOTO_KEYBOARD
                 self.assertEqual(self.check_post(method)["json"], {**expected, kind: "id_123-A"})
                 self.assertEqual(self.bot.send_media(kind, b"bytes", caption="abc",
                                                      silent=True, reply_to=21), 37)
                 request = self.check_post(method)
+                if kind == "photo":
+                    expected["reply_markup"] = json.dumps(PHOTO_KEYBOARD)
                 self.assertEqual(request["data"], {
                     **expected, "disable_notification": "true",
                     "reply_parameters": json.dumps({"message_id": 21, "allow_sending_without_reply": True}),
@@ -298,7 +356,10 @@ class TelegramTests(unittest.TestCase):
             with self.subTest(kind=kind, name=name):
                 self.assertEqual(self.bot.send_media(kind, source, silent=True), 37)
                 request = self.check_post(method)
-                self.assertEqual(request["data"], {"chat_id": OWNER, "disable_notification": "true"})
+                expected = {"chat_id": OWNER, "disable_notification": "true"}
+                if kind == "photo":
+                    expected["reply_markup"] = json.dumps(PHOTO_KEYBOARD)
+                self.assertEqual(request["data"], expected)
                 self.assertEqual(request["files"], {kind: (name, source, mime)})
 
     def test_never_passes_urls_paths_or_unknown_types(self):

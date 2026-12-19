@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 # This repository distributes source, tests and documentation only.
-_ALLOWED = {".gitignore", "requirements.txt", "requirements-ocr.txt"}
+_ALLOWED = {".gitignore", "requirements.txt", "requirements-ocr.txt", "requirements-context.txt"}
 _PATTERNS = {
     "credential": rb"(?:[0-9]{6,}:[a-zA-Z0-9_-]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{24,})",
     "local path": rb"(?:/(?:home|Users)/[^/\s\"']+/|[A-Za-z]:\\Users\\[^\\]+\\)",

@@ -1,6 +1,6 @@
 # T-3PO
 
-T-3PO copies a single Telegram conversation into your own private bot chat. It can import both sides of an exported conversation in chronological order and translate Ukrainian text, speech and text visible in photos locally. Its only posting destination is the paired owner's bot chat. The separate live listener currently receives videos and voice messages.
+T-3PO mirrors one Telegram conversation into the paired owner's private bot chat. History import uses offline translation. The live listener supports text, photos, video and voice. Choose local or Codex translation separately for messages and photos in `/settings`. Reading an image always requires a button tap.
 
 ## First import
 
@@ -31,7 +31,7 @@ Use `y` or `yes` at ordinary confirmation prompts. Uppercase works too. The bulk
 - Confirm that Chat Automation is disconnected. Enter the bot token at the hidden prompt. Keep the token and one-time command private. An existing `T3PO_BOT_TOKEN` environment variable takes precedence. T-3PO never asks for a Telegram account login code.
 - On first pairing, send the complete printed `/start` command to **your own bot** within three minutes. The wizard checks the senders against the export before saving the pairing.
 - After account verification, the wizard suggests the contact name from the export or your previously saved label. Press Enter or type `y` to accept, or type a different label. The earlier preview uses generic sender labels for privacy.
-- Type `y` or `yes` to send one pending item privately. Inspect that item in Telegram. Type `all` to send the remaining history. Any other answer stops the import. A single item may include separate replies for a label, long caption, translated speech or image text.
+- Type `y` or `yes` to send one pending item privately. Inspect that item in Telegram. Type `all` to send the remaining history. Any other answer stops the import. A single item may include separate replies for a label, long caption, or translated speech.
 
 Keep the computer awake and the terminal open. T-3PO spaces requests at least 1.05 seconds apart to respect [Telegram's per-chat rate guidance](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this). Model processing, uploads and rate limits add time. All history posts use silent notifications. They appear as new bot messages with original sender and UTC date labels. The importer never sends, forwards, reacts, marks messages read or types in the original conversation.
 
@@ -53,7 +53,7 @@ New history posts and live media use the chosen label. Your own messages use `Yo
 | --- | --- |
 | Text and captions | Your wording stays intact. Your friend's Cyrillic text gets an English translation alongside the original. Commands remain text and link previews are disabled. |
 | Replies | A native reply links to a confirmed earlier copy when possible. Missing or external parents stay unlinked. |
-| Photos | Original photo and optional local translation of Cyrillic text detected by OCR. Photos over 10 MB and up to 50 MB travel as documents. |
+| Photos | Original photo with a **🔍 Read & translate** button. Use it once the listener is running. Photos over 10 MB and up to 50 MB travel as documents. |
 | Videos, round videos and voice notes | Original playable media first, then a reply for detected Ukrainian speech. Videos sent as files stay documents. |
 | Stickers and animations | Supported formats are uploaded. Stickers and round videos receive a separate label reply. |
 | Disappearing media | A fixed notice directs you to the original chat. There is no copying or translation of the attachment or caption. |
@@ -66,7 +66,7 @@ Cyrillic text is assumed to be Ukrainian for this chat. Other languages, acronym
 
 Press Ctrl+C to stop. Run `setup` again with the same bot, archive and local database. Completed records and confirmed parts are skipped. A confirmed rate-limit rejection gets one delayed retry. If delivery is uncertain, inspect your private bot chat first. Type `seen` only if that post arrived, or `absent` only after confirming it did not. Press Enter if unsure. A post confirmed manually may lack a reply link because its Telegram ID was never returned.
 
-Keep the export until you have verified the imported timeline and any missing media. The wizard leaves Chat Automation off and never deletes the archive. **Keep the pairing database** at `~/.local/share/t-3po/mirror.sqlite3`. It contains the chosen contact label, numeric IDs, delivery state and part types. It contains no tokens, transcripts, captions or media. While a post is incomplete, a temporary checksum helps detect changes to text between attempts. If setup reports a changed partial item, restore the same archive and models. The checksum is cleared when the item finishes. Removing it loses pairing and duplicate protection. An older installation with `private/mirror.sqlite3` should move the database to the new location while all processes are stopped, retaining a private backup. Never overwrite an existing destination.
+Keep the export until you have verified the imported timeline and any missing media. The wizard leaves Chat Automation off and never deletes the archive. **Keep the pairing database** at `~/.local/share/t-3po/mirror.sqlite3`. It contains the contact label, numeric IDs, delivery state, part types, preferences and recent request identifiers. It contains no tokens, transcripts, captions or media. While a post is incomplete, a temporary checksum helps detect changes to text between attempts. If setup reports a changed partial item, restore the same archive and models. The checksum is cleared when the item finishes. Removing it loses pairing and duplicate protection. An older installation with `private/mirror.sqlite3` should move the database to the new location while all processes are stopped, retaining a private backup. Never overwrite an existing destination.
 
 ## Other commands
 
@@ -80,21 +80,54 @@ python3 -B tools/inspect_export.py "/path/to/result.json"
 
 The separate `pair` and `replay-media` commands remain available for media-only setups. Use `setup` for chronological imports. Running media replay or listening first would put those posts ahead of older text.
 
-### Optional live media after import
+### Live translation after import
 
-Only after verifying the import, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** for just the selected conversation. Keep sending, edits, deletes, payment and profile permissions off. The listener requires the export's numeric chat ID. A bot is bound to one source chat. Use a separate test bot to rehearse with a different consenting chat.
+Wait for the importer to finish and verify its timeline. Run only one process for the bot. For live messages, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** to just the selected conversation. Keep sending, edits, deletes, payment and profile permissions off. The listener verifies the private chat and owner for each connection. There is no outbound relay to the other person.
+
+Agree with your contact on any cloud use before enabling it. Automatic text translation shares eligible incoming text and captions with OpenAI. When context is on, excerpts can include both participants' words. Image processing shares the entire selected photo, which can include faces or personal details. The two settings are independent. Review [Telegram's content terms](https://telegram.org/tos/content-licensing), [its business bot rules](https://telegram.org/tos/bot-developers) and [ChatGPT data controls](https://help.openai.com/en/articles/7730893-data-controls-in-chatgpt).
+
+Use the [Codex CLI](https://developers.openai.com/codex/noninteractive/) signed in with ChatGPT. Run `codex login status` in your own terminal. T-3PO needs no copied subscription token or API key. It requests GPT-6 Luna with low reasoning at standard speed. Codex uses the [plan allowance or available credits](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business). ChatGPT Instant text pricing does not apply. There is no automatic switch to API billing. Review any extra credit or recharge settings on your account.
+
+The following Bash example starts both Codex modes on the first run. Omit `--codex` for offline defaults. A stored preference takes precedence over this initial flag on later runs. You can enable either mode separately in the bot. Pillow is required to send a sanitized image to Codex. Local OCR also needs the Tesseract libraries and models described below.
 
 ```sh
 (
   read -rs -p "Bot token: " T3PO_BOT_TOKEN
   echo
   export T3PO_BOT_TOKEN
-  read -rp "Friend's numeric Telegram ID: " FRIEND_ID
-  .venv/bin/python -B -m t3po listen --friend-id "$FRIEND_ID" --consent
+  read -rp "Contact's numeric Telegram ID: " FRIEND_ID
+  .venv/bin/python -B -m t3po listen --friend-id "$FRIEND_ID" --consent --codex
 )
 ```
 
-The listener checks the owner, connection and selected chat before copying media. Live clips larger than the [20 MB download limit](https://core.telegram.org/bots/api#getfile) may remain playable without translation. Press Ctrl+C to stop and disconnect in Telegram to revoke access. Live text, photo updates, edit synchronization and sending your replies to the friend remain disabled.
+#### In your private bot chat
+
+| Action | What happens |
+| --- | --- |
+| Tap **🔍 Read & translate** under a photo | The selected reader transcribes that photo and translates Ukrainian into English. The result replies to the photo. A cloud request contains the image and fixed instructions, without chat context or captions. |
+| Reply to an older photo with `/ocr` or 🔍 | T-3PO offers a button when Telegram supplies a confirmed photo from this mirror. Nothing is scanned or uploaded until you tap. No ZIP or new import is needed. |
+| `/settings` or `/status` | Check and change text, photo and context preferences. A switch to Codex requires confirmation. Reopen settings if a panel has expired. |
+| `/offline` | Turn both Codex modes off and clear translation context. This does not stop mirroring to Telegram. |
+| `/codex` | Open the text opt-in. Photo settings stay separate. |
+| `/forget` | Confirm removal of cached text for this conversation. Pairing, delivery mappings and Telegram posts stay intact. |
+
+Only the paired owner can operate the controls. Start the listener before tapping. On startup, queued business messages use local processing and old taps are ignored. Queued `/offline` commands are honored. Rapid repeat taps are suppressed. If a request expires while the listener is busy, tap again. Photos attached as documents, protected or disappearing items and inaccessible posts cannot be read with the button. Existing automatic OCR replies stay untouched.
+
+Incoming Cyrillic texts and captions are treated as Ukrainian. T-3PO copies your own direct messages unchanged when Telegram supplies them. With Codex enabled, the model gets at most ten recent eligible messages by default. For replies it can also see the cached parent and three earlier and three later neighbors, all preceding the new message. Overlaps are removed. The combined excerpt is limited to 8,000 characters. The export never seeds the cache. Audio, including voice notes and videos, stays on the existing local speech path. Live clips over the [Telegram download limit](https://core.telegram.org/bots/api#getfile) may remain playable without translation.
+
+Text falls back to the local model if Codex fails. If both fail, the original remains visible with a notice. Failed Codex photo requests offer a separate offline retry. The CLI runs in a private temporary directory without the bot token, user config, tools or session persistence. It can decline requests on machines with global instructions, managed settings, unsupported CLI options or an unavailable login. Processing is sequential, so a slow request can delay later messages.
+
+#### Keeping context across restarts
+
+By default the cache lives only in memory. To keep context across restarts install the optional dependencies and append `--remember-context` to the listener command each time.
+
+```sh
+uv pip install --python .venv/bin/python -r requirements-context.txt
+```
+
+T-3PO encrypts message text using a key in the OS keyring (Secret Service or macOS Keychain). If a secure store cannot be used, it falls back to memory and reports that in the terminal. The owner-only `~/.local/share/t-3po/context.sqlite3` contains encrypted text plus readable routing IDs and dates. Context expires after 30 days or 2,000 messages, whichever comes first. Customize the limits with `--retention-days`, `--context-limit`, `--recent` and `--reply-radius`. Verified edit and deletion updates remove cached text without editing previous mirror posts.
+
+After stopping the listener, `.venv/bin/python -B -m t3po clear-context` clears the sole selected conversation locally without contacting Telegram. Use `/forget` for a specific paired conversation. Local deletion does not erase backups, Telegram posts or provider records. Press Ctrl+C to stop listening and disconnect in Telegram to revoke access.
 
 ## Before sharing the source
 
@@ -131,10 +164,13 @@ uv pip install --only-binary=:all: --python .venv/bin/python -r requirements-ocr
 
 The optional FFmpeg executable enables generated-media tests. Runtime decoding uses PyAV. The models are [Whisper medium converted by SYSTRAN](https://huggingface.co/Systran/faster-whisper-medium) and [Helsinki-NLP OPUS-MT Ukrainian to English](https://huggingface.co/Helsinki-NLP/opus-mt-uk-en) using the [Sams200 CTranslate2 conversion](https://huggingface.co/Sams200/opus-mt-uk-en) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Set `T3PO_MODEL` to another local multilingual Whisper directory to trade accuracy for speed.
 
-The optional photo reader uses Pillow, tesserocr and the [Apache-2.0 Tesseract fast models](https://github.com/tesseract-ocr/tessdata_fast) for Ukrainian and English. The installer checks the pinned model files before use. If compatible binary wheels are unavailable, omit the two OCR installation commands. Setup reports when photo text recognition is unavailable.
+The optional photo reader uses Pillow, tesserocr and the [Apache-2.0 Tesseract fast models](https://github.com/tesseract-ocr/tessdata_fast) for Ukrainian and English. The installer checks the pinned model files before use. If compatible binary wheels are unavailable, omit the two OCR installation commands. Codex photo input needs only Pillow from the OCR requirements.
 
 ## Project notes
 
+- [Photo controls plan](docs/superpowers/plans/2026-12-18-photo-controls.md)
+- [Live translation design](docs/superpowers/specs/2026-12-18-live-translation-design.md)
+- [Photo button design](docs/superpowers/specs/2026-12-18-photo-button-design.md)
 - [Design and safety checks](docs/superpowers/specs/2026-12-18-telegram-mirror-design.md)
 - [First milestone implementation plan](docs/superpowers/plans/2026-12-18-offline-export-check.md)
 - [Offline history preview plan](docs/superpowers/plans/2026-12-18-history-preview.md)

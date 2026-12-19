@@ -97,13 +97,12 @@ def _models(directory, entries):
     speech = UkrainianSpeech(str(whisper), translator=translate)
     vision = None
     if any(e.kind == "photo" for e in entries):
-        reader = PhotoText(directory / "ocr", translate)
-        if reader.available():
-            vision = reader
-        else:
-            print("Photo text recognition is unavailable. Photos can still be copied.")
+        # Keep the local reader for old, partially delivered OCR replies only.
+        # New photos need no OCR installation to be imported.
+        vision = PhotoText(directory / "ocr", translate)
+        print("Photo text can be read on demand in your private bot chat when the listener is active.")
     audio = any(e.kind in ("video", "document", "video_note", "voice") for e in entries)
-    if audio or vision or any(e.needs_translation for e in entries):
+    if audio or any(e.needs_translation for e in entries):
         if not all((opus / name).is_file() for name in ("source.spm", "target.spm", "model.bin", "config.json")):
             raise SetupError("Install the local Ukrainian to English translation model before setup.")
     if audio and not all((whisper / name).is_file() for name in ("model.bin", "tokenizer.json", "config.json")):
@@ -173,7 +172,7 @@ def _wizard(source, models, data):
         print("No eligible history to import.")
         return
     if not _confirm("Do you have permission to copy this history to your private Telegram bot chat "
-                    "and translate it locally, including audio and photos?"):
+                    "and translate its audio and message text locally, including captions on photos?"):
         return
     speech, translate, vision = _models(models, entries)
     if not _confirm("Show up to five messages here? They may remain in terminal scrollback."):

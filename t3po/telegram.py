@@ -49,6 +49,31 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
+def _callback_markup(buttons):
+    if not isinstance(buttons, (list, tuple)) or not buttons:
+        raise TelegramError("Invalid callback keyboard.")
+    keyboard = []
+    for row in buttons:
+        if not isinstance(row, (list, tuple)) or not row:
+            raise TelegramError("Invalid callback keyboard.")
+        converted = []
+        for button in row:
+            if not isinstance(button, (tuple, list)) or len(button) != 2:
+                raise TelegramError("Invalid callback button.")
+            label, data = button
+            if not isinstance(label, str) or not label or not isinstance(data, str):
+                raise TelegramError("Invalid callback button.")
+            try:
+                label.encode("utf-8")
+                if not 1 <= len(data.encode("utf-8")) <= 64:
+                    raise TelegramError("Invalid callback button.")
+            except UnicodeError:
+                raise TelegramError("Invalid callback button.") from None
+            converted.append({"text": label, "callback_data": data})
+        keyboard.append(converted)
+    return {"inline_keyboard": keyboard}
+
+
 def _file_id(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
         raise TelegramError("Invalid Telegram file ID.")
@@ -81,6 +106,9 @@ class Telegram:
             if any(key in data or key in (files or {}) for key in _DESTINATION_FIELDS):
                 raise TelegramError("Destination overrides are forbidden.")
             data = {**data, "chat_id": self.owner_id}
+        elif method == "answerCallbackQuery":
+            if set(data) != {"callback_query_id", "text"} or files:
+                raise TelegramError("Invalid callback answer.")
         elif method not in ("getMe", "getUpdates", "getFile", "getBusinessConnection"):
             raise TelegramError("Unsupported Telegram operation.")
         if files:
@@ -140,7 +168,8 @@ class Telegram:
             raise TelegramError("Invalid poll timeout.")
         data = {
             "timeout": timeout,
-            "allowed_updates": ["message", "business_message", "business_connection"],
+            "allowed_updates": ["message", "business_message", "business_connection",
+                                "callback_query", "edited_business_message", "deleted_business_messages"],
         }
         if offset is not None:
             data["offset"] = offset
@@ -150,6 +179,13 @@ class Telegram:
         ):
             raise TelegramError("Invalid updates.")
         return updates
+
+    def answer_callback(self, query_id: str, text: str) -> None:
+        if not isinstance(query_id, str) or not query_id or not isinstance(text, str) or len(text) > 200:
+            raise TelegramError("Invalid callback answer.")
+        result = self._post("answerCallbackQuery", {"callback_query_id": query_id, "text": text})
+        if result is not True:
+            raise TelegramError("Telegram did not confirm the callback answer.")
 
     def download(self, file_id: str) -> bytes:
         item = self._post("getFile", {"file_id": _file_id(file_id)})
@@ -199,10 +235,12 @@ class Telegram:
         return result["message_id"]
 
     def send_text(self, text: str, *, reply_to: int | None = None, silent: bool = False,
-                  allow_sending_without_reply: bool = False) -> int:
+                  allow_sending_without_reply: bool = False, buttons=None) -> int:
         if not isinstance(text, str):
             raise TelegramError("Invalid message text.")
         data = {"text": text, "link_preview_options": {"is_disabled": True}}
+        if buttons is not None:
+            data["reply_markup"] = _callback_markup(buttons)
         return self._send("sendMessage", data, reply_to, silent,
                           allow_sending_without_reply=allow_sending_without_reply)
 
@@ -212,6 +250,8 @@ class Telegram:
             raise TelegramError("Unsupported Telegram media type.")
         method, name, mime = _MEDIA[kind]
         data = {"caption": caption} if caption and kind not in ("video_note", "sticker") else {}
+        if kind == "photo":
+            data["reply_markup"] = _callback_markup([[("🔍 Read & translate", "photo:read")]])
         files = None
         if isinstance(source, bytes):
             # Select fixed upload names from the payload, never an archive path.

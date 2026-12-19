@@ -95,7 +95,11 @@ class PhotoText:
             return False
 
     def translate(self, image: bytes) -> str:
-        """Translate only lines containing Cyrillic, preserving their reading order."""
+        """Legacy import continuation uses just the translated lines."""
+        return self.photo(image)[1]
+
+    def photo(self, image: bytes) -> tuple[str, str]:
+        """Return the transcription together with the translated Cyrillic lines."""
         try:
             text = _read_text(self.directory, image)
             if len(text) > 16_000:
@@ -106,6 +110,6 @@ class PhotoText:
             translated = [self.translator(_translation_input(line)).strip() for line in lines]
             if not all(translated):
                 raise ValueError
-            return "\n".join(translated)
+            return text.strip(), "\n".join(translated)
         except Exception:
             raise VisionError("Could not translate photo text locally.") from None

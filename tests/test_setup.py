@@ -153,13 +153,23 @@ class TerminalSetup(unittest.TestCase):
         os.environ["T3PO_MODEL"] = str(custom)
         self.assertIn("Voice message", self.wizard("yes", "yes", "no"))
 
-    def test_missing_ocr_is_explicit_and_optional(self):
+    def test_photo_only_import_does_not_require_ocr_or_translation_models(self):
         self.export(message(1, "Caption", photo="a.jpg"))
-        with patch.object(setup.PhotoText, "available", return_value=False):
-            out = self.wizard("yes", "yes", "no")
+        (self.path.parent / "a.jpg").write_bytes(b"fictional photo")
+        for file in (self.models / "uk-en").iterdir():
+            file.unlink()
+        self.api.send_media.return_value = 101
+        with patch.object(setup.PhotoText, "available", return_value=True) as available, \
+                patch.object(setup.PhotoText, "translate", return_value="Read text") as scan:
+            out = self.wizard(*READY, "yes")
         self.assertIn("Photo text", out)
+        self.assertIn("on demand", out)
         self.assertIn("Caption", out)
-        self.password.assert_not_called()
+        available.assert_not_called()
+        scan.assert_not_called()
+        self.translate.assert_not_called()
+        self.api.send_media.assert_called_once()
+        self.api.send_text.assert_not_called()
 
     def test_pair_trial_bulk_and_finished_resume(self):
         out = self.wizard(*READY, "")

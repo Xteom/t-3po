@@ -79,10 +79,16 @@ class PrivateDelivery(unittest.TestCase):
             self.assertIn("Hello!", requests[0][1]["text"])
             self.assertEqual(requests[1][1]["reply_parameters"]["message_id"], 101)
             self.assertEqual(json.loads(requests[2][1]["reply_parameters"])["message_id"], 102)
-            self.assertIn("Book title", requests[3][1]["text"])
-            self.assertEqual(requests[3][1]["reply_parameters"]["message_id"], 103)
+            self.assertEqual(json.loads(requests[2][1]["reply_markup"]), {
+                "inline_keyboard": [[{"text": "🔍 Read & translate", "callback_data": "photo:read"}]],
+            })
+            self.assertEqual(requests[3][0], "sendVoice")
+            self.assertNotIn("Book title", str(requests))
+            ocr.translate.assert_not_called()
+            self.assertTrue(all("reply_markup" not in data for method, data in requests
+                                if method != "sendPhoto"))
             self.assertIn("self-destructing", requests[-2][1]["text"])
             self.assertIn("unavailable", requests[-1][1]["text"])
             self.assertEqual(speech.translate.call_count, 2)
-            self.assertEqual(len(requests), 13)
+            self.assertEqual(len(requests), 12)
             session.get.assert_not_called()

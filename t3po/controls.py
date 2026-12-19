@@ -196,8 +196,8 @@ class Controls:
             return
         if action == "photo:codex" and not self.photos:
             self._panel("Enable Codex for photos? Tapping Read & translate or replying with /ocr "
-                        "sends the whole photo to OpenAI immediately. Faces and private details may be visible. Confirm "
-                        "only if both people agree.",
+                        "sends the whole photo to OpenAI immediately. Faces and private details may be "
+                        "visible. Confirm only if both people agree.",
                         [[("Both agree · enable photos", "photo:agree"), ("Cancel", "cancel")]])
             return
         if action == "context:forget":
@@ -266,7 +266,7 @@ class Controls:
                         or not now - 300 <= msg["date"] <= now + 30):
                     self._post("Photo not scanned. Send a fresh /ocr reply to the photo.")
                 else:
-                    self._scan(f"ocr:{msg['message_id']}", photo, self.photos, from_command=True)
+                    self._scan(f"ocr:{msg['message_id']}", photo, self.photos, command_date=msg["date"])
         else:
             return False
         return True
@@ -312,23 +312,25 @@ class Controls:
             return False
         return self._scan(key, photo, self.photos and data != "photo:local")
 
-    def _scan(self, key, photo, cloud, *, from_command=False):
+    def _scan(self, key, photo, cloud, *, command_date=None):
         target, file_id = photo
         mode = "Codex" if cloud else "offline OCR"
         now = int(time.time())
+        # A second /ocr sent during a slow scan may reach us well after the cooldown.
+        requested = now if command_date is None else min(now, command_date)
         with self.db:
             self.db.execute("DELETE FROM photo_requests WHERE started<?", (now - 86400,))
             claimed = self.db.execute("""INSERT INTO photo_requests VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(bot,owner,friend,photo,reader) DO UPDATE SET
                 callback=excluded.callback,started=excluded.started
                 WHERE photo_requests.callback<>excluded.callback
-                AND photo_requests.started<=excluded.started-15""",
-                (*self.scope, target, mode, key, now))
+                AND photo_requests.started<=?""",
+                (*self.scope, target, mode, key, now, requested - 15))
         if not claimed.rowcount:
-            if not from_command:
+            if command_date is None:
                 self.api.answer_callback(key, "Already requested. Please wait a moment.")
             return False
-        if not from_command:
+        if command_date is None:
             # Telegram rejects expired queries. Do not start work unless it acknowledges this tap.
             self.api.answer_callback(key, "Reading with " + mode + "…")
         try:

@@ -98,6 +98,20 @@ class ButtonTests(unittest.TestCase):
         self.api.answer_callback.assert_not_called()
         relay.handle.assert_not_called()
 
+    def test_rapid_ocr_replies_do_not_repeat_a_slow_scan(self):
+        self.ctrl.handle(live(photo=PHOTO))
+        target = message(photo=PHOTO)
+        with patch("t3po.controls.time.time", return_value=1000) as clock:
+            self.ctrl.handle(command("/ocr", date=1000, reply_to_message=target))
+            # The listener only receives the second command after the first scan finishes.
+            clock.return_value = 1030
+            self.ctrl.handle(command("/ocr", message_id=322, date=1001, reply_to_message=target))
+            self.api.download.assert_called_once_with("large")
+            self.cloud.photo.assert_called_once()
+            self.ctrl.handle(command("/ocr", message_id=323, date=1030, reply_to_message=target))
+            self.assertEqual(self.cloud.photo.call_count, 2)
+        self.api.answer_callback.assert_not_called()
+
     def test_emoji_still_offers_a_button_for_old_photos(self):
         self.db.execute("INSERT INTO media VALUES (9,23,45,31,100,1)")
         self.ctrl.handle(command("🔍", reply_to_message=message(photo=PHOTO)))

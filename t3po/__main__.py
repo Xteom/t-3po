@@ -136,7 +136,7 @@ def _start_listener(args, mirror, api, translate):
             print("Encrypted context unavailable. Using memory for this session.", file=sys.stderr)
         text = "Codex Low" if controls.text else "offline"
         photo = "Codex Low" if controls.photos else "offline"
-        print(f"Text and captions use {text}. Photos use {photo} only after a button tap.")
+        print(f"Text and captions use {text}. Photos use {photo} only on a button tap or /ocr reply.")
         install_handler = (threading.current_thread() is threading.main_thread()
                            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
         with ExitStack() as shutdown:

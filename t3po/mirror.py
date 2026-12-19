@@ -221,8 +221,9 @@ class MediaMirror:
                 posted = self._post(self.api.send_text, caption[:limit], reply_to=reply, silent=silent,
                                     allow_sending_without_reply=True)
             else:
+                options = {"photo_button": False} if kind == "photo" and item.get("album_photo") else {}
                 posted = self._post(self.api.send_media, kind, source, caption=caption[:limit],
-                                    reply_to=reply, silent=silent)
+                                    reply_to=reply, silent=silent, **options)
         with self.db:
             self.db.execute("UPDATE media SET mirror=? WHERE (bot,owner,friend,original)=(?,?,?,?)",
                             (posted, *key))
@@ -305,7 +306,7 @@ class MediaMirror:
             return None
         expires = disappearing(msg)
         # A mirrored photo loses source forwarding and timer metadata. Apply those
-        # restrictions before a copy with an interactive button can ever exist.
+        # restrictions before the owner can request OCR on the copy.
         if kind == "photo" and not expires and restricted(msg):
             return None
         item = {"id": msg["message_id"], "type": "message",
@@ -314,6 +315,8 @@ class MediaMirror:
                                "video": "video_file", "document": "video_file"}.get(kind)}
         if kind == "photo":
             item["photo"] = True
+            # Telegram marks every member, even when an album spans multiple polls.
+            item["album_photo"] = bool(msg.get("media_group_id"))
         if kind == "document" and msg[kind].get("mime_type") == "image/gif":
             # A GIF sent as a file must reuse its document ID, without a speech scan.
             item["media_type"] = "animation"

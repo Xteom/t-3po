@@ -53,6 +53,7 @@ class TelegramTests(unittest.TestCase):
             lambda: self.bot.send_media([], "id"),
             lambda: self.bot.send_media("voice", "id", caption=[]),
             lambda: self.bot.send_media("video", "id", silent="false"),
+            lambda: self.bot.send_media("photo", "id", photo_button="false"),
         ]
         for call in calls:
             with self.subTest(call=call), self.assertRaises(TelegramError):
@@ -325,6 +326,13 @@ class TelegramTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(TelegramError):
                 self.bot.send_text("test", reply_to=value)
         self.session.post.assert_not_called()
+
+    def test_photo_button_can_be_omitted_without_affecting_later_photos(self):
+        self.session.post.return_value = response(SENT)
+        self.bot.send_media("photo", "album_file", photo_button=False)
+        self.assertNotIn("reply_markup", self.check_post("sendPhoto")["json"])
+        self.bot.send_media("photo", "standalone_file")
+        self.assertEqual(self.check_post("sendPhoto")["json"]["reply_markup"], PHOTO_KEYBOARD)
 
     def test_sends_file_ids_or_named_uploads_only_to_owner(self):
         self.session.post.return_value = response(SENT)

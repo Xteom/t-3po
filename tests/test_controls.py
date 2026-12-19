@@ -84,17 +84,73 @@ class ButtonTests(unittest.TestCase):
         self.cloud.photo.assert_called_once()
         self.api.send_text.assert_called_once()
 
-    def test_ocr_and_emoji_only_offer_a_button_for_old_photos(self):
+    def test_ocr_immediately_reads_an_old_photo_once_and_never_relays(self):
         self.db.execute("INSERT INTO media VALUES (9,23,45,31,100,1)")
-        self.ctrl.handle(command("/ocr", reply_to_message=message(photo=PHOTO)))
+        relay = Mock(enabled=True)
+        self.start(relay=relay)
+        request = command("/ocr", date=int(time.time()), reply_to_message=message(photo=PHOTO))
+        self.assertTrue(self.ctrl.handle(request))
+        self.start(relay=relay)
+        self.assertTrue(self.ctrl.handle(request))
+        self.api.download.assert_called_once_with("large")
+        self.cloud.photo.assert_called_once_with(b"fictional")
+        self.api.send_text.assert_called_once_with("Cat\n➖➖➖➖➖\nКіт", reply_to=100, silent=False)
+        self.api.answer_callback.assert_not_called()
+        relay.handle.assert_not_called()
+
+    def test_emoji_still_offers_a_button_for_old_photos(self):
+        self.db.execute("INSERT INTO media VALUES (9,23,45,31,100,1)")
+        self.ctrl.handle(command("🔍", reply_to_message=message(photo=PHOTO)))
         self.api.download.assert_not_called()
         self.cloud.photo.assert_not_called()
         data = self.api.send_text.call_args.kwargs["buttons"][0][0][1]
         self.ctrl.handle(tap(data, message(201)))
         self.cloud.photo.assert_called_once_with(b"fictional")
         self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 100)
-        self.ctrl.handle(command("🔍", reply_to_message=message(photo=PHOTO)))
+
+    def test_ocr_requires_a_fresh_owner_reply_to_a_confirmed_private_photo(self):
+        self.db.execute("INSERT INTO media VALUES (9,23,45,31,100,1)")
+        self.db.execute("INSERT INTO media VALUES (9,23,45,32,101,0)")
+        now = int(time.time())
+        target = message(photo=PHOTO)
+        request = command("/ocr", date=now, reply_to_message=target)
+        self.ctrl.handle(request, queued=True)
+        for extra in ({"date": now - 301}, {"date": now + 60}, {"edit_date": now},
+                      {"is_from_offline": True}, {"from": {"id": 98, "is_bot": False}},
+                      {"forward_origin": {}}, {"chat": {"id": 23, "type": "group"}}):
+            self.ctrl.handle({"message": {**request["message"], **extra}})
+        for extra in ({"message_id": 101}, {"message_id": 999}, {"from": OWNER},
+                      {"from": {"id": 77, "is_bot": True}}, {"forward_origin": {}},
+                      {"has_protected_content": True}, {"self_destruct_period_seconds": 2},
+                      {"chat": {"id": 98, "type": "private"}}, {"photo": []}):
+            self.ctrl.handle(command("/ocr", date=now, reply_to_message={**target, **extra}))
+        self.api.download.assert_not_called()
+        self.local.photo.assert_not_called()
+        self.cloud.photo.assert_not_called()
+
+    def test_ocr_uses_the_current_offline_reader(self):
+        self.ctrl.handle(live(photo=PHOTO, media_group_id="album"))
+        self.ctrl.handle(command("/offline"))
+        self.ctrl.handle(command("/ocr", date=int(time.time()), reply_to_message=message(photo=PHOTO)))
+        self.local.photo.assert_called_once_with(b"fictional")
+        self.cloud.photo.assert_not_called()
+        self.api.answer_callback.assert_not_called()
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 100)
+
+    def test_ocr_cloud_failure_offers_an_explicit_offline_retry(self):
+        self.ctrl.handle(live(photo=PHOTO))
+        self.cloud.photo.side_effect = RuntimeError("sensitive")
+        self.assertTrue(self.ctrl.handle(command("/ocr", date=int(time.time()),
+                                                 reply_to_message=message(photo=PHOTO))))
         self.cloud.photo.assert_called_once()
+        self.local.photo.assert_not_called()
+        self.api.answer_callback.assert_not_called()
+        self.assertNotIn("sensitive", str(self.api.send_text.call_args))
+        self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 100)
+        data = self.api.send_text.call_args.kwargs["buttons"][0][0][1]
+        self.assertEqual(data, "photo:local")
+        self.ctrl.handle(tap(data, message(201)))
+        self.local.photo.assert_called_once()
 
     def test_unauthorized_and_stale_callbacks_never_download(self):
         self.ctrl.handle(tap())
@@ -500,11 +556,12 @@ class ButtonTests(unittest.TestCase):
         self.api.download.assert_not_called()
         self.cloud.photo.assert_not_called()
 
-    def test_telegram_button_round_trip_and_caption_separation(self):
+    def telegram_controls(self, *, background=False):
         from types import SimpleNamespace
         from t3po.telegram import Telegram
         from t3po.context import Context
         requests = []
+        ids = count(100)
         def post(url, *, json, **options):
             method = url.rsplit("/", 1)[-1]
             requests.append((method, json))
@@ -518,7 +575,7 @@ class ButtonTests(unittest.TestCase):
                 self.assertIn(method, ("sendPhoto", "sendMessage"))
                 self.assertEqual(json["chat_id"], 23)
                 self.assertNotIn("business_connection_id", json)
-                result = message(100 if method == "sendPhoto" else 101)
+                result = message(next(ids))
             return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "result": result})
         session = Mock()
         session.post.side_effect = post
@@ -529,7 +586,36 @@ class ButtonTests(unittest.TestCase):
         context = Context(None, mirror.scope)
         self.addCleanup(context.close)
         controls = Controls(mirror, codex=self.cloud, local_photo=self.local,
-                            local_text=self.offline, context=context)
+                            local_text=self.offline, context=context, background=background)
+        self.addCleanup(controls.close)
+        return controls, requests, session
+
+    def test_album_photos_across_polls_have_no_buttons_and_only_selected_photo_is_read(self):
+        controls, requests, session = self.telegram_controls(background=True)
+        for mid, file_id in enumerate(("first", "second", "single"), 11):
+            extra = {"media_group_id": "album"} if mid < 13 else {}
+            photo = [PHOTO[0], dict(PHOTO[1], file_id=file_id)]
+            controls.handle(live(mid, photo=photo, caption=file_id, **extra))
+            controls.flush()
+        posts = [payload for method, payload in requests if method == "sendPhoto"]
+        self.assertEqual([p["photo"] for p in posts], ["first", "second", "single"])
+        self.assertEqual([p["caption"] for p in posts], ["Friend\nfirst", "Friend\nsecond", "Friend\nsingle"])
+        self.assertEqual(["reply_markup" in p for p in posts], [False, False, True])
+        self.assertFalse(any(method in ("sendMessage", "getFile") for method, _ in requests))
+        self.cloud.photo.assert_not_called()
+        self.local.photo.assert_not_called()
+        session.get.assert_not_called()
+        requests.clear()
+        target = message(101, photo=[PHOTO[0], dict(PHOTO[1], file_id="second")])
+        controls.handle(command("/ocr", date=int(time.time()), reply_to_message=target))
+        self.assertEqual([method for method, _ in requests], ["getFile", "sendMessage"])
+        self.assertEqual(requests[0][1]["file_id"], "second")
+        self.cloud.photo.assert_called_once_with(b"data")
+        self.assertEqual(requests[1][1]["reply_parameters"]["message_id"], 101)
+        self.assertNotIn("reply_markup", requests[1][1])
+
+    def test_telegram_button_round_trip_and_caption_separation(self):
+        controls, requests, session = self.telegram_controls()
         controls.handle(live(photo=PHOTO, caption="Кіт"))
         self.assertEqual([r[0] for r in requests], ["getBusinessConnection", "sendPhoto"])
         self.cloud.translate.assert_called_once_with("Кіт", [])

@@ -264,12 +264,14 @@ class Telegram:
                           allow_sending_without_reply=allow_sending_without_reply)
 
     def send_media(self, kind: str, source: str | bytes, *, caption: str = "",
-                   reply_to: int | None = None, silent: bool = False) -> int:
+                   reply_to: int | None = None, silent: bool = False, photo_button: bool = True) -> int:
         if not isinstance(kind, str) or kind not in _MEDIA or not isinstance(caption, str):
             raise TelegramError("Unsupported Telegram media type.")
+        if type(photo_button) is not bool:
+            raise TelegramError("Invalid photo button option.")
         method, name, mime = _MEDIA[kind]
         data = {"caption": caption} if caption and kind not in ("video_note", "sticker") else {}
-        if kind == "photo":
+        if kind == "photo" and photo_button:
             data["reply_markup"] = _callback_markup([[("🔍 Read & translate", "photo:read")]])
         files = None
         if isinstance(source, bytes):

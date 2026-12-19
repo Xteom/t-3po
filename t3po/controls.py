@@ -1,4 +1,4 @@
-"""Private owner actions. Only a verified inline callback may read a photo."""
+"""Private owner actions. Only a verified tap or /ocr reply may read a photo."""
 
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -161,11 +161,12 @@ class Controls:
             buttons.append([("Turn sending off", "relay:off") if enabled else
                             ("Enable sending…", "relay:enable")])
         self._panel(f"T-3PO settings\n\n1 · Text and captions — {label(self.text)}\n"
-                    f"2 · Photos — {label(self.photos)}, only on a button tap\n"
+                    f"2 · Photos — {label(self.photos)}, on tap or /ocr\n"
                     f"3 · Text context — {cache}\n"
                     f"4 · Original text — {'shown' if originals else 'hidden'}\n{outbound}\n"
                     "Voice and video translation stays on this device. Codex uses your ChatGPT allowance. "
-                    "Reply to a photo with /ocr to request a button.", buttons)
+                    "Album photos have no buttons. Reply to one photo with /ocr to scan it immediately "
+                    "or with 🔍 to get a button.", buttons)
 
     def _change(self, action):
         if action.startswith("relay:") and self.relay is not None:
@@ -194,8 +195,8 @@ class Controls:
                         [[("Both agree · enable text", "text:agree"), ("Cancel", "cancel")]])
             return
         if action == "photo:codex" and not self.photos:
-            self._panel("Enable Codex for photos? Only tapping Read & translate sends the selected "
-                        "whole photo to OpenAI. Faces and private details may be visible. Confirm "
+            self._panel("Enable Codex for photos? Tapping Read & translate or replying with /ocr "
+                        "sends the whole photo to OpenAI immediately. Faces and private details may be visible. Confirm "
                         "only if both people agree.",
                         [[("Both agree · enable photos", "photo:agree"), ("Cancel", "cancel")]])
             return
@@ -255,10 +256,17 @@ class Controls:
             self._change("context:forget")
         elif command in ("/ocr", "🔍"):
             photo = self._photo(msg.get("reply_to_message"))
-            if photo:
+            if not photo:
+                self._post("Reply to a photo I copied here with /ocr to scan it or 🔍 to get a button.")
+            elif command == "🔍":
                 self._offer(photo)
             else:
-                self._post("Reply with /ocr to a photo I copied to this private chat.")
+                now = time.time()
+                if (msg.get("is_from_offline") or "edit_date" in msg
+                        or not now - 300 <= msg["date"] <= now + 30):
+                    self._post("Photo not scanned. Send a fresh /ocr reply to the photo.")
+                else:
+                    self._scan(f"ocr:{msg['message_id']}", photo, self.photos, from_command=True)
         else:
             return False
         return True
@@ -300,11 +308,11 @@ class Controls:
                 photo = pending
                 self.photo_prompts.pop(number)
         if not photo:
-            self.api.answer_callback(key, "Expired. Use /settings or reply to a photo with /ocr.")
+            self.api.answer_callback(key, "Expired. Use /settings or reply with 🔍 for a new photo button.")
             return False
         return self._scan(key, photo, self.photos and data != "photo:local")
 
-    def _scan(self, key, photo, cloud):
+    def _scan(self, key, photo, cloud, *, from_command=False):
         target, file_id = photo
         mode = "Codex" if cloud else "offline OCR"
         now = int(time.time())
@@ -317,10 +325,12 @@ class Controls:
                 AND photo_requests.started<=excluded.started-15""",
                 (*self.scope, target, mode, key, now))
         if not claimed.rowcount:
-            self.api.answer_callback(key, "Already requested. Please wait a moment.")
+            if not from_command:
+                self.api.answer_callback(key, "Already requested. Please wait a moment.")
             return False
-        # Telegram rejects expired queries. Do not start work unless it acknowledges this tap.
-        self.api.answer_callback(key, "Reading with " + mode + "…")
+        if not from_command:
+            # Telegram rejects expired queries. Do not start work unless it acknowledges this tap.
+            self.api.answer_callback(key, "Reading with " + mode + "…")
         try:
             image = self.api.download(file_id)
         except TelegramError:

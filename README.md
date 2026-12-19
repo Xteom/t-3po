@@ -1,6 +1,6 @@
 # T-3PO
 
-T-3PO mirrors one Telegram conversation into the paired owner's private bot chat. History import uses offline translation. The live listener supports text, photos, video, voice, stickers and GIFs. Choose local or Codex translation separately for messages and photos in `/settings`. Reading an image always requires a button tap.
+T-3PO mirrors one Telegram conversation into the paired owner's private bot chat. History import uses offline translation. The live listener supports text, photos, video, voice, stickers and GIFs. Choose local or Codex translation separately for messages and photos in `/settings`. T-3PO reads an image only when you tap its button or reply with `/ocr`.
 
 ## First import
 
@@ -116,10 +116,12 @@ The following Bash example starts both Codex modes on the first run. Omit `--cod
 
 #### In your private bot chat
 
+New Telegram album photos arrive as individual copies without buttons. Reply to the photo you want with **`/ocr`** to scan just that image immediately. Standalone photos keep their button, even if several arrive close together. Existing posts stay unchanged.
+
 | Action | What happens |
 | --- | --- |
-| Tap **🔍 Read & translate** under a photo | The selected reader transcribes that photo and translates Ukrainian into English. The result replies to the photo. A cloud request contains the image and fixed instructions, without chat context or captions. |
-| Reply to an older photo with `/ocr` or 🔍 | T-3PO offers a button when Telegram supplies a confirmed photo from this mirror. Nothing is scanned or uploaded until you tap. No ZIP or new import is needed. |
+| Reply to a mirrored photo with `/ocr` or tap **🔍 Read & translate** | The selected reader immediately transcribes that photo and translates Ukrainian into English. The result replies to the photo. With Codex photos enabled, OpenAI receives the whole selected image and fixed instructions, without chat context or captions. This also works on older confirmed photos. |
+| Reply to a mirrored photo with 🔍 | T-3PO offers a button for that photo and waits for your tap before scanning. |
 | `/settings` or `/status` | Check the sending destination and permission, or change text, photo and context preferences. Enabling sending or switching to Codex requires confirmation. Reopen settings if a panel has expired. |
 | `/stop` | Turn off sending to the contact. The listener keeps mirroring incoming messages. |
 | **Hide original text** or **Show original text** | Choose whether to include the source below a translation. This applies to new messages, captions, history copies and text read from photos. |
@@ -137,17 +139,17 @@ Good morning!
 
 Open `/settings` and tap **Hide original text** for translation only. If a translation fails, is identical or isn't needed, the original stays visible. The choice survives restarts and affects only how new copies appear. Existing posts, photo attachments, translation providers and context settings stay unchanged.
 
-Only the paired owner can operate the controls. Start the listener before tapping. On startup, queued business messages use local processing and old taps are ignored. Queued `/offline` commands are honored. Rapid repeat taps are suppressed. If a request expires while the listener is busy, tap again. Photos attached as documents, protected or disappearing items and inaccessible posts cannot be read with the button. Existing automatic OCR replies stay untouched.
+Only the paired owner can operate the controls. Start the listener before requesting a scan. On startup, queued business messages use local processing and old taps and `/ocr` replies are ignored. Queued `/offline` commands are honored. T-3PO skips scheduled scan commands, commands over five minutes old and rapid repeat requests. If a request expires, try again. Photos attached as documents, protected or disappearing items and inaccessible posts are ineligible for OCR.
 
 Incoming Cyrillic texts and captions are treated as Ukrainian. T-3PO copies your own direct messages unchanged when Telegram supplies them. With Codex enabled, the model gets at most ten recent eligible messages by default. For replies it can also see the cached parent and three earlier and three later neighbors, all preceding the new message. Overlaps are removed. The combined excerpt is limited to 8,000 characters. The export never seeds the cache. Audio, including voice notes and videos, stays on the existing local speech path. Live clips over the [Telegram download limit](https://core.telegram.org/bots/api#getfile) may remain playable without translation.
 
 #### Live translation speed
 
-The first eligible text or caption starts a private [Codex app server](https://developers.openai.com/codex/app-server/). Two translations can run at once. Each gets a new temporary conversation with only the permitted context, captured in arrival order. T-3PO holds faster results behind earlier messages so replies stay attached. You see one final translation. Private controls and outgoing messages can still be processed while translations run. Telegram pacing, tap-only photo scans and local speech processing can still delay delivery.
+The first eligible text or caption starts a private [Codex app server](https://developers.openai.com/codex/app-server/). Two translations can run at once. Each gets a new temporary conversation with only the permitted context, captured in arrival order. T-3PO holds faster results behind earlier messages so replies stay attached. You see one final translation. Private controls and outgoing messages can still be processed while translations run. Telegram pacing, photo scans and local speech processing can still delay delivery.
 
 The process stops after ten idle minutes, when you turn off text translation or clear context, and on normal listener shutdown. The next eligible request starts a fresh process. Its private temporary directory references the current user's owner-only Codex login file through a symbolic link. T-3PO never reads or copies the token. No Telegram credential, user config, tools, or previous thread history goes to the process. This requires the Codex CLI's isolated ephemeral threads and a file-based ChatGPT login. An incompatible CLI, unavailable login, rejected output or timeout causes local fallback. Unusually large bursts can also fall back to local translation to limit queued work.
 
-If both translators fail, the original remains visible with a notice. Photos still require a tap and use a separate single-use process. A failed Codex photo request offers an offline retry.
+If both translators fail, the original remains visible with a notice. Each requested Codex photo scan uses a separate single-use process. A failed Codex photo request offers an offline retry.
 
 #### Keeping context across restarts
 
@@ -200,6 +202,7 @@ The optional photo reader uses Pillow, tesserocr and the [Apache-2.0 Tesseract f
 
 ## Project notes
 
+- [Choosing an album photo for OCR](docs/superpowers/specs/2026-12-19-album-ocr-design.md)
 - [Translation layout and original text](docs/superpowers/specs/2026-12-19-original-text-design.md)
 - [Forwarded labels](docs/superpowers/specs/2026-12-18-forwarded-labels-design.md)
 - [Photo controls plan](docs/superpowers/plans/2026-12-18-photo-controls.md)

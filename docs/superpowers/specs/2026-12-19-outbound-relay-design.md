@@ -1,0 +1,11 @@
+# Sending from the private mirror
+
+This implements the [approved mirror plan](2026-12-18-telegram-mirror-design.md) for the single paired conversation. With sending enabled, a new ordinary message typed by the paired owner in the private bot chat goes to the selected contact through the owner's Telegram connection. Send the exact text without translation, prompts, labels or an AI-generated response. Never send anything from before activation, from the startup backlog or from another sender. Commands, controls, setup tokens, forwards and notices stay private.
+
+Support standalone photos, voice notes, videos, round videos, stickers and files with their original captions. Use Telegram file IDs without downloading or sending them to a model. Decline unsupported, protected, expiring or grouped content privately. A reply needs a confirmed mapping to a live message in this chat. A missing, deleted, external or unverified historical target fails privately. Telegram may omit a reply link if the original disappears during delivery. Report that without resending. Preserve edits only for confirmed outgoing text or captions. Never propagate deletions.
+
+Enable the feature for the existing pairing only, with a private off switch. When enabled, `/settings` shows the destination and whether Telegram has granted reply permission. Verify the active business connection, owner and permission before each send. Use the stored contact ID as the sole destination. Capture connection updates on the listener and recheck them with Telegram. The user may need to grant **Reply to Messages** for only the selected conversation on their phone.
+
+Claim each message in the local database before sending. Save only routing, time and delivery metadata. Never queue a refused or uncertain send for later. Tell the owner about missing permissions, the 24-hour window, invalid replies and delivery uncertainty. Private history, settings and translation replies retain their owner-only transport.
+
+Use a separate fictional conversation and simulated Telegram responses to verify routing, fail-closed authorization, native replies, duplicate suppression, restarts, revocation, slow or failed calls, echoes, commands, settings and media. Do not send a test message to the real contact or change the contact selection.

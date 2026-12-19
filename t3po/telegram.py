@@ -33,6 +33,10 @@ class TelegramRejected(TelegramError):
         super().__init__("Telegram rejected the send.")
 
 
+class WindowExpired(TelegramRejected):
+    """Telegram explicitly rejected this business send because the peer has not written recently."""
+
+
 class ConnectionUnavailable(TelegramError):
     """Telegram has explicitly rejected access to this business connection."""
 
@@ -80,6 +84,50 @@ def _file_id(value):
     return value
 
 
+def _exchange(api, method, data, *, files=None, wait=0):
+    """Execute one canonical request after its transport has fixed the operation and destination."""
+    if files:
+        fields = {k: json.dumps(v) if isinstance(v, (bool, dict)) else v
+                  for k, v in data.items()}
+        payload = {"data": fields, "files": files}
+    else:
+        payload = {"json": data}
+    try:
+        response = api._session.post(
+            f"{_API}/bot{api._token}/{method}", **payload,
+            allow_redirects=False, timeout=(10, max(60, wait + 10)),
+        )
+        body = response.json()
+    except (OSError, ValueError, RecursionError):
+        # HTTP exceptions can include the complete URL, including the bot token.
+        raise TelegramError("Telegram request failed.") from None
+    status = response.status_code
+    if (not isinstance(body, dict) or type(status) is not int
+            or not isinstance(body.get("description", ""), str)):
+        raise TelegramError("Invalid Telegram response.")
+    if (status == 200 and body.get("ok") is True and "result" in body
+            and "error_code" not in body and "parameters" not in body):
+        return body["result"]
+    # A contradictory or malformed rejection must never permit an automatic resend.
+    code = body.get("error_code")
+    params = body.get("parameters", {})
+    if (body.get("ok") is False and "result" not in body
+            and type(code) is int and code == status and isinstance(params, dict)):
+        if code == 429 and _positive(params.get("retry_after")):
+            raise TelegramRateLimit(params["retry_after"])
+        if method == "getBusinessConnection" and code in (400, 403, 404):
+            raise ConnectionUnavailable("Business connection unavailable.")
+        if (method in (_SEND_METHODS | {"sendAudio", "editMessageText", "editMessageCaption"})
+                and code in (400, 401, 403, 404, 413)
+                and "retry_after" not in params):
+            if (code == 400 and "business_connection_id" in data
+                    and body.get("description") in ("BUSINESS_PEER_USAGE_MISSING",
+                                                    "Bad Request: BUSINESS_PEER_USAGE_MISSING")):
+                raise WindowExpired(code)
+            raise TelegramRejected(code)
+    raise TelegramError("Telegram did not confirm the request.")
+
+
 class Telegram:
     def __init__(self, token: str, owner_id: int | None = None, *, session=None):
         if not isinstance(token, str) or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
@@ -111,41 +159,7 @@ class Telegram:
                 raise TelegramError("Invalid callback answer.")
         elif method not in ("getMe", "getUpdates", "getFile", "getBusinessConnection"):
             raise TelegramError("Unsupported Telegram operation.")
-        if files:
-            fields = {k: json.dumps(v) if isinstance(v, (bool, dict)) else v
-                      for k, v in data.items()}
-            payload = {"data": fields, "files": files}
-        else:
-            payload = {"json": data}
-        try:
-            response = self._session.post(
-                f"{_API}/bot{self._token}/{method}", **payload,
-                allow_redirects=False, timeout=(10, max(60, wait + 10)),
-            )
-            body = response.json()
-        except (OSError, ValueError, RecursionError):
-            # HTTP exceptions can include the complete URL, including the bot token.
-            raise TelegramError("Telegram request failed.") from None
-        status = response.status_code
-        if (not isinstance(body, dict) or type(status) is not int
-                or not isinstance(body.get("description", ""), str)):
-            raise TelegramError("Invalid Telegram response.")
-        if (status == 200 and body.get("ok") is True and "result" in body
-                and "error_code" not in body and "parameters" not in body):
-            return body["result"]
-        # A contradictory or malformed rejection must never permit an automatic resend.
-        code = body.get("error_code")
-        params = body.get("parameters", {})
-        if (body.get("ok") is False and "result" not in body
-                and type(code) is int and code == status and isinstance(params, dict)):
-            if code == 429 and _positive(params.get("retry_after")):
-                raise TelegramRateLimit(params["retry_after"])
-            if method == "getBusinessConnection" and code in (400, 403, 404):
-                raise ConnectionUnavailable("Business connection unavailable.")
-            if (method in _SEND_METHODS and code in (400, 401, 403, 404, 413)
-                    and "retry_after" not in params):
-                raise TelegramRejected(code)
-        raise TelegramError("Telegram did not confirm the request.")
+        return _exchange(self, method, data, files=files, wait=wait)
 
     def bot_id(self) -> int:
         bot = self._post("getMe", {})
@@ -168,7 +182,7 @@ class Telegram:
             raise TelegramError("Invalid poll timeout.")
         data = {
             "timeout": timeout,
-            "allowed_updates": ["message", "business_message", "business_connection",
+            "allowed_updates": ["message", "edited_message", "business_message", "business_connection",
                                 "callback_query", "edited_business_message", "deleted_business_messages"],
         }
         if offset is not None:

@@ -101,6 +101,7 @@ class MediaMirror:
         self.db, self.api, self.speech = db, api, speech
         self.owner, self.friend = owner, friend
         self.scope = (bot, owner, friend)
+        self.on_connection = self.on_live_copy = None
         self.interval, self.next_post = interval, 0.0
         db.execute("""CREATE TABLE IF NOT EXISTS selected_chat (
             bot INTEGER, owner INTEGER, friend INTEGER, PRIMARY KEY(bot, owner))""")
@@ -201,6 +202,8 @@ class MediaMirror:
                     self._reply("Ukrainian → English\n" + translation.strip(), posted, silent)
         with self.db:
             self.db.execute("UPDATE media SET done=1 WHERE (bot,owner,friend,original)=(?,?,?,?)", key)
+        if self.on_live_copy and not silent and not notice:
+            self.on_live_copy(original, posted)
         return True
 
     def _reply(self, text, posted, silent):
@@ -218,10 +221,13 @@ class MediaMirror:
             connection = self.api.connection(connection_id)
         except ConnectionUnavailable:
             return False
-        return (connection.get("id") == connection_id and connection.get("is_enabled") is True
+        verified = (connection.get("id") == connection_id and connection.get("is_enabled") is True
                 and isinstance(connection.get("user"), dict)
                 and type(connection["user"].get("id")) is int and connection["user"]["id"] == self.owner
                 and type(connection.get("user_chat_id")) is int and connection["user_chat_id"] == self.owner)
+        if verified and self.on_connection:
+            self.on_connection(connection)
+        return verified
 
     def live_title(self, msg, *, include_sender=False):
         """Build the visible sender lines without including any origin details."""

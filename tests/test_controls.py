@@ -265,6 +265,123 @@ class ButtonTests(unittest.TestCase):
         self.api.send_text.assert_not_called()
         self.cloud.translate.assert_not_called()
 
+    def test_outbound_settings_require_fresh_owner_confirmation_and_preserve_preferences(self):
+        relay = Mock(enabled=False)
+        relay.status.return_value = "Reply permission unavailable"
+        relay.set_enabled.side_effect = lambda value: setattr(relay, "enabled", value)
+        self.start(relay=relay)
+        self.mirror.contact_name = "Example friend"
+        self.ctrl.handle(command("/settings"))
+        panel = self.api.send_text.call_args
+        self.assertIn("Example friend", panel.args[0])
+        self.assertIn(relay.status.return_value, panel.args[0])
+        self.assertIn("relay:enable", str(panel.kwargs["buttons"]))
+        self.assertFalse(self.ctrl.handle(tap("relay:agree", message(201))))
+        self.ctrl.handle(tap("relay:enable", message(201)))
+        prompt = self.api.send_text.call_args
+        self.assertIn("Example friend", prompt.args[0])
+        self.assertIn("as written", prompt.args[0])
+        self.assertIn("relay:agree", str(prompt.kwargs["buttons"]))
+        self.ctrl.handle(command("/settings"))
+        self.assertFalse(self.ctrl.handle(tap("relay:agree", message(202))))
+        self.ctrl.handle(tap("relay:enable", message(203)))
+        self.assertFalse(self.ctrl.handle(tap("relay:agree", message(204)), queued=True))
+        self.assertFalse(self.ctrl.handle(tap("relay:agree", message(204), who=BOT)))
+        relay.set_enabled.assert_not_called()
+        self.assertTrue(self.ctrl.handle(tap("relay:agree", message(204))))
+        relay.set_enabled.assert_called_once_with(True)
+        self.assertIn("relay:off", str(self.api.send_text.call_args.kwargs["buttons"]))
+        self.assertTrue(self.ctrl.handle(tap("relay:off", message(205))))
+        relay.set_enabled.assert_called_with(False)
+        self.assertTrue(self.ctrl.text)
+        self.assertTrue(self.ctrl.photos)
+        self.context.clear.assert_not_called()
+        relay.handle.assert_not_called()
+
+    def test_stop_wins_during_startup_and_invalidates_pending_confirmation(self):
+        relay = Mock(enabled=False)
+        self.start(relay=relay)
+        self.ctrl.handle(command("/settings"))
+        self.assertIn("selected contact", self.api.send_text.call_args.args[0])
+        self.ctrl.handle(tap("relay:enable", message(201)))
+        self.ctrl.handle(command("/stop", **{"from": BOT}), queued=True)
+        relay.set_enabled.assert_not_called()
+        self.assertTrue(self.ctrl.handle(command("/stop"), queued=True))
+        relay.set_enabled.assert_called_once_with(False)
+        self.assertFalse(self.ctrl.handle(tap("relay:agree", message(202))))
+        self.assertTrue(self.ctrl.text)
+        self.assertTrue(self.ctrl.photos)
+
+    def test_old_enable_confirmation_expires_even_without_a_new_panel(self):
+        relay = Mock(enabled=False)
+        self.start(relay=relay)
+        with patch("t3po.controls.time.monotonic", return_value=100):
+            self.ctrl.handle(command("/settings"))
+            self.ctrl.handle(tap("relay:enable", message(201)))
+        with patch("t3po.controls.time.monotonic", return_value=1000):
+            self.assertFalse(self.ctrl.handle(tap("relay:agree", message(202))))
+        relay.set_enabled.assert_not_called()
+
+    def test_turn_off_survives_expired_telegram_callback(self):
+        relay = Mock(enabled=True)
+        self.start(relay=relay)
+        self.ctrl.handle(command("/settings"))
+        self.api.answer_callback.side_effect = TelegramError("expired")
+        with self.assertRaises(TelegramError):
+            self.ctrl.handle(tap("relay:off", message(201)))
+        relay.set_enabled.assert_called_once_with(False)
+
+    def test_new_private_messages_and_edits_use_distinct_relay_paths(self):
+        relay = Mock()
+        self.start(relay=relay)
+        msg = command("  As written!  ")["message"]
+        self.ctrl.handle({"message": msg}, queued=True)
+        relay.handle.assert_called_once_with(msg, queued=True)
+        self.ctrl.handle({"edited_message": msg})
+        relay.handle.assert_called_with(msg, queued=False, edited=True)
+        restricted = dict(msg, has_protected_content=True)
+        self.ctrl.handle({"message": restricted})
+        relay.handle.assert_called_with(restricted, queued=False)
+        relay.handle.reset_mock()
+        for name in ("/settings", "/status", "/codex", "/forget", "/ocr", "🔍", "/offline"):
+            self.assertTrue(self.ctrl.handle(command(name)))
+        relay.handle.assert_not_called()
+        self.cloud.translate.assert_not_called()
+        self.offline.assert_not_called()
+
+    def test_only_verified_business_deletions_reach_relay(self):
+        relay = Mock()
+        self.start(relay=relay)
+        event = {"id": "abc", "is_enabled": False}
+        self.ctrl.handle({"business_connection": event}, queued=True)
+        relay.connection_update.assert_called_once_with(event)
+        gone = {"business_connection_id": "abc", "chat": {"type": "private", "id": 45},
+                "message_ids": [52]}
+        self.ctrl.handle({"edited_business_message": live()["business_message"]})
+        self.ctrl.handle({"deleted_business_messages": dict(gone, chat=CHAT)})
+        relay.deleted.assert_not_called()
+        self.ctrl.handle({"deleted_business_messages": gone})
+        relay.deleted.assert_called_once_with([52])
+
+    def test_confirmed_outgoing_context_observes_text_consent_without_translation(self):
+        relay = Mock()
+        self.start(relay=relay)
+        msg = live(who=23, text="Example")["business_message"]
+        relay.remember(msg)
+        self.context.remember.assert_called_once_with(msg)
+        self.context.remember.reset_mock()
+        for changes in ({"date": 1}, {"date": int(time.time()) + 90}, {"forward_origin": {}},
+                        {"text": ""}):
+            relay.remember(dict(msg, **changes))
+        self.ctrl.handle(command("/settings"))
+        self.ctrl.handle(tap("context:toggle", message(201)))
+        relay.remember(msg)
+        self.ctrl.handle(command("/offline"))
+        relay.remember(msg)
+        self.context.remember.assert_not_called()
+        self.cloud.translate.assert_not_called()
+        self.offline.assert_not_called()
+
     def test_disappearing_markers_and_forwarded_original_cannot_be_laundered_into_buttons(self):
         for i, properties in enumerate(({"ttl_seconds": 6}, {"is_view_once": True},
                                         {"ephemeral_message_id": 8}, {"forward_origin": {}},

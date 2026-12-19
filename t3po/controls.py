@@ -31,14 +31,21 @@ def _private(msg, owner):
 class Controls:
     """Handle commands in the private mirror separately from business updates."""
 
-    def __init__(self, mirror, *, codex, local_photo, local_text, context, text=False, photos=False):
+    def __init__(self, mirror, *, codex, local_photo, local_text, context, text=False, photos=False,
+                 relay=None):
         self.mirror, self.api, self.db = mirror, mirror.api, mirror.db
         self.scope = mirror.scope
         self.bot, self.owner, self.friend = self.scope
         self.codex, self.local_photo, self.local_text = codex, local_photo, local_text
         self.context = context
+        self.relay = relay
+        if relay is not None:
+            relay.remember = self._remember_outgoing
+            relay.discard = lambda key, ids: self.cache("discard", key, ids)
         self.cache_failed = False
         self.panels = OrderedDict()
+        self.latest_panel = None
+        self.confirm_until = 0
         self.photo_prompts = OrderedDict()
         with self.db:
             self.db.execute("""CREATE TABLE IF NOT EXISTS preferences(
@@ -99,7 +106,9 @@ class Controls:
         return None
 
     def _panel(self, text, buttons):
+        self.latest_panel = None
         mid = self._post(text, buttons=buttons)
+        self.latest_panel = mid
         self.panels[mid] = {data for row in buttons for _, data in row}
         if len(self.panels) > 12:
             self.panels.popitem(last=False)
@@ -121,20 +130,41 @@ class Controls:
         originals = show_original(self.db, self.scope)
         display_button = (("Hide original text", "original:hide") if originals else
                           ("Show original text", "original:show"))
+        buttons = [[("Text · " + title, data) for title, data in choice("text", self.text)],
+                   [("Photos · " + title, data) for title, data in choice("photo", self.photos)],
+                   [("Turn context off" if self.use_context else "Turn context on", "context:toggle"),
+                    ("Clear context", "context:forget")],
+                   [display_button],
+                   [("Use offline only", "all:offline")]]
+        outbound = ""
+        if self.relay is not None:
+            enabled = self.relay.enabled
+            destination = self.mirror.contact_name or "selected contact"
+            outbound = (f"5 · Sending to {destination} — {'on' if enabled else 'off'}\n"
+                        f"{self.relay.status()}\n")
+            buttons.append([("Turn sending off", "relay:off") if enabled else
+                            ("Enable sending…", "relay:enable")])
         self._panel(f"T-3PO settings\n\n1 · Text and captions — {label(self.text)}\n"
                     f"2 · Photos — {label(self.photos)}, only on a button tap\n"
                     f"3 · Text context — {cache}\n"
-                    f"4 · Original text — {'shown' if originals else 'hidden'}\n\n"
-                    "Voice and video stay local. Codex uses your ChatGPT allowance. "
-                    "Reply to a photo with /ocr to request a button.",
-                    [[("Text · " + title, data) for title, data in choice("text", self.text)],
-                     [("Photos · " + title, data) for title, data in choice("photo", self.photos)],
-                     [("Turn context off" if self.use_context else "Turn context on", "context:toggle"),
-                      ("Clear context", "context:forget")],
-                     [display_button],
-                     [("Use offline only", "all:offline")]])
+                    f"4 · Original text — {'shown' if originals else 'hidden'}\n{outbound}\n"
+                    "Voice and video translation stays on this device. Codex uses your ChatGPT allowance. "
+                    "Reply to a photo with /ocr to request a button.", buttons)
 
     def _change(self, action):
+        if action.startswith("relay:") and self.relay is not None:
+            if action == "relay:enable":
+                destination = self.mirror.contact_name or "selected contact"
+                self._panel(f"Send to {destination} from your Telegram account? New messages "
+                            "you type here will be sent as written, including replies and single "
+                            "attachments with their captions. Use /stop to turn sending off.",
+                            [[("Confirm sending", "relay:agree"), ("Cancel", "relay:cancel")]])
+                self.confirm_until = time.monotonic() + 180
+                return
+            if action == "relay:agree" and self.relay.set_enabled(True) is False:
+                self._post("Sending is off. Verify the selected conversation before enabling it.")
+            self._settings()
+            return
         if action in ("original:hide", "original:show"):
             save_show_original(self.db, self.scope, action == "original:show")
             self.panels.clear()
@@ -188,7 +218,11 @@ class Controls:
         if not _private(msg, self.owner) or not _human(msg.get("from"), self.owner):
             return False
         command = msg.get("text")
-        if command == "/offline":
+        if command == "/stop" and self.relay is not None:
+            self.relay.set_enabled(False)
+            self.latest_panel = None
+            self._post("Sending is off.")
+        elif command == "/offline":
             self._change("all:offline")
         elif queued:
             return False
@@ -218,7 +252,14 @@ class Controls:
             self.api.answer_callback(key, "Please tap again now that the listener is online.")
             return False
         number = mid["message_id"]
+        if data.startswith("relay:") and (number != self.latest_panel or
+                (data == "relay:agree" and time.monotonic() > self.confirm_until)):
+            self.api.answer_callback(key, "Expired. Open /settings again.")
+            return False
         if data in self.panels.get(number, ()):
+            if data == "relay:off" and self.relay is not None:
+                # An expired callback must never leave delivery enabled.
+                self.relay.set_enabled(False)
             self.api.answer_callback(key, "Settings")
             self.panels.pop(number)
             self._change(data)
@@ -274,15 +315,23 @@ class Controls:
     def _translated(self, original, english):
         return translated_text(original, english, show_original=show_original(self.db, self.scope))
 
+    def _text_eligible(self, msg):
+        return (self.text and not self.cache_failed and type(msg.get("date")) is int
+                and self.text_since <= msg["date"] <= time.time() + 30
+                and not restricted(msg) and msg["from"].get("is_bot") is False)
+
+    def _remember_outgoing(self, msg):
+        source = msg.get("text") or msg.get("caption")
+        if self.use_context and isinstance(source, str) and source.strip() and self._text_eligible(msg):
+            self.cache("remember", msg)
+
     def _render(self, msg, queued):
         contact = msg["from"]["id"] == self.friend
         source = msg.get("text") or msg.get("caption")
         if not isinstance(source, str) or not source.strip():
             return self.mirror.live_title(msg, include_sender="photo" in msg)
         title = self.mirror.live_title(msg, include_sender=True)
-        eligible = (self.text and not queued and not self.cache_failed and type(msg.get("date")) is int
-                    and self.text_since <= msg["date"] <= time.time() + 30
-                    and not restricted(msg) and msg["from"].get("is_bot") is False)
+        eligible = not queued and self._text_eligible(msg)
         needs_english = contact and re.search("[А-Яа-яІіЇїЄєҐґ]", source)
         english = ""
         if eligible:
@@ -306,7 +355,15 @@ class Controls:
 
     def handle(self, update, *, queued=False):
         if "message" in update:
-            return self._command(update["message"], queued)
+            msg = update["message"]
+            if self._command(msg, queued):
+                return True
+            return self.relay is not None and self.relay.handle(msg, queued=queued)
+        if self.relay is not None and "edited_message" in update:
+            return self.relay.handle(update["edited_message"], queued=queued, edited=True)
+        if self.relay is not None and isinstance(update.get("business_connection"), dict):
+            self.relay.connection_update(update["business_connection"])
+            return False
         if isinstance(update.get("callback_query"), dict):
             return self._callback(update["callback_query"], queued)
         for name in ("edited_business_message", "deleted_business_messages"):
@@ -315,5 +372,7 @@ class Controls:
                 ids = event.get("message_ids", [event.get("message_id")])
                 if isinstance(ids, list):
                     self.cache("discard", event["business_connection_id"], ids)
+                    if name == "deleted_business_messages" and self.relay is not None:
+                        self.relay.deleted(ids)
                 return False
         return self.mirror.live(update, render=lambda msg: self._render(msg, queued))

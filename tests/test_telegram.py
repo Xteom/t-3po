@@ -65,6 +65,9 @@ class TelegramTests(unittest.TestCase):
             ("sendMessage", {"chat_id": OWNER, "business_connection_id": "other"}),
             ("sendPhoto", {"ephemeral_message_parameters": {"receiver_user_id": 444}}),
             ("forwardMessage", {"chat_id": OWNER}),
+            ("sendAudio", {"business_connection_id": "other"}),
+            ("editMessageText", {"message_id": 3}),
+            ("editMessageCaption", {"message_id": 3}),
             ("../other", {}),
         ]:
             with self.subTest(method=method), self.assertRaises(TelegramError):
@@ -83,7 +86,7 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(bot.updates(None), [])
         self.assertEqual(self.check_post("getUpdates")["json"], {
             "timeout": 25,
-            "allowed_updates": ["message", "business_message", "business_connection",
+            "allowed_updates": ["message", "edited_message", "business_message", "business_connection",
                                 "callback_query", "edited_business_message", "deleted_business_messages"],
         })
         for method, args in [(bot.send_text, ("test",)), (bot.send_media, ("voice", "id")),
@@ -116,7 +119,7 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(request["json"]["offset"], 323)
         self.assertEqual(request["json"]["timeout"], 40)
         self.assertEqual(set(request["json"]["allowed_updates"]), {
-            "message", "business_message", "business_connection", "callback_query",
+            "message", "edited_message", "business_message", "business_connection", "callback_query",
             "edited_business_message", "deleted_business_messages",
         })
         self.assertGreater(request["timeout"][1], 40)

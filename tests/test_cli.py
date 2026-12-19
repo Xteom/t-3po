@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import time
 import unittest
@@ -166,6 +167,38 @@ class CommandTests(unittest.TestCase):
         with patch("t3po.__main__.time.sleep"):
             self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 0)
         self.owner.updates.assert_called_with(16)
+
+    def test_listener_constructs_relay_for_selected_mirror(self):
+        args = cli.options(["listen", "--consent", "--friend-id", "45"])
+        from t3po.mirror import MediaMirror
+        from t3po.state import database
+        self.pair()
+        with database(self.root) as db:
+            mirror = MediaMirror(db, 9, 45, self.owner, self.speech)
+            constructor = Mock()
+            with patch.dict("sys.modules", {"t3po.relay": SimpleNamespace(Relay=constructor)}), \
+                    patch.object(cli, "listen") as loop, redirect_stdout(self.out):
+                cli._start_listener(args, mirror, self.owner, Mock())
+            constructor.assert_called_once_with(mirror)
+            controls, api = loop.call_args.args
+            self.assertIs(controls.relay, constructor.return_value)
+            self.assertIs(api, self.owner)
+
+    def test_private_edits_keep_startup_boundary_and_advance_before_dispatch(self):
+        old = [{"update_id": i, "edited_message": {}} for i in range(1, 102)]
+        fresh = {"update_id": 102, "edited_message": {}}
+        self.owner.updates.side_effect = [old[:100], old[100:], [fresh], KeyboardInterrupt]
+        controls = Mock()
+        def handle(update, *, queued):
+            self.assertEqual(queued, update["update_id"] <= 101)
+            if not queued:
+                raise TelegramError("uncertain")
+        controls.handle.side_effect = handle
+        with self.assertRaises(KeyboardInterrupt), patch.object(cli.time, "sleep"), \
+                redirect_stdout(self.out), redirect_stderr(self.out):
+            cli.listen(controls, self.owner)
+        self.assertEqual(controls.handle.call_count, 102)
+        self.owner.updates.assert_called_with(103)
 
     def test_offline_clear_scoped_context_no_credentials_or_network(self):
         self.pair()

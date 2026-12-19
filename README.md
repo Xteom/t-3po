@@ -83,9 +83,16 @@ The separate `pair` and `replay-media` commands remain available for media-only 
 
 ### Live translation after import
 
-Wait for the importer to finish and verify its timeline. Run only one process for the bot. For live messages, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** to just the selected conversation. Keep sending, edits, deletes, payment and profile permissions off. The listener verifies the private chat and owner for each connection.
+Wait for the importer to finish and verify its timeline. Run only one process for the bot. For live messages, enable [Secretary Mode](https://core.telegram.org/bots/features#business-bots) and connect the bot under **Settings → Chat Automation** to just the selected conversation. Leave all optional permissions off for a read-only mirror. The listener verifies the private chat and owner for each connection.
 
-**Send messages to your contact in the original conversation.** The private bot chat accepts commands and button taps while the listener runs. Ordinary text you type there stays in that chat. Starting the listener does not relay it later.
+**Sending starts off.** To send from the private bot chat, first run the listener. In Telegram's Chat Automation settings, grant **Reply to Messages** for the selected contact only. Leave mark-as-read, deletion, payment and profile permissions off. Open `/settings` in the bot, verify the destination, tap **Enable sending…** and **Confirm sending**. If T-3PO is waiting for a connection, save a change to the reply permission while it is listening or wait for a new message in the selected chat. Check `/status` again.
+
+While sending is on, ordinary new messages you send to the bot go to the selected contact from your Telegram account. T-3PO sends your words unchanged, with no translation or confirmation prompt. Single photos, videos, voice notes, round videos, audio, files, stickers and animations use Telegram's existing file IDs. Edits apply only to text or captions on messages successfully sent during this activation. Deletions stay on their original side. Type **`/stop`** or tap **Turn sending off** to stop sending and keep receiving translations.
+
+- Commands, button taps, old messages and messages waiting at startup stay private. Forwards, grouped albums, scheduled messages, spoilers, protected content and disappearing media are excluded. Send unsupported items in the original chat.
+- Reply to a new live copy or a message you successfully sent through this version. Imported posts and older copies lack verified reply targets. T-3PO refuses an unresolved reply. If the target disappears during delivery, [Telegram can deliver the message without a reply link](https://core.telegram.org/bots/api#replyparameters). T-3PO warns you when it cannot confirm the link.
+- [Telegram requires an incoming message from your contact within the last 24 hours](https://core.telegram.org/bots/api#businessbotrights). Your own direct message does not reopen this window. T-3PO checks permissions before every send and reports failures privately. It skips messages older than five minutes and never queues or retries a failed or uncertain delivery. If delivery is unconfirmed, check the original chat before trying again.
+- The private pairing database stores the sending switch, connection ID, permission status, message IDs, dates, content types and delivery state. The relay stores no message bodies or files there. Your existing translation context preferences still apply to confirmed outgoing text and captions.
 
 Forwarded text and captions use local translation and stay out of the conversation context. The live listener skips forwarded photos, including their captions. [Telegram's forwarding metadata](https://core.telegram.org/bots/api#messageorigin) describes where a message came from and cannot reliably identify news photos. The history importer still handles exported photos separately.
 
@@ -111,9 +118,10 @@ The following Bash example starts both Codex modes on the first run. Omit `--cod
 | --- | --- |
 | Tap **🔍 Read & translate** under a photo | The selected reader transcribes that photo and translates Ukrainian into English. The result replies to the photo. A cloud request contains the image and fixed instructions, without chat context or captions. |
 | Reply to an older photo with `/ocr` or 🔍 | T-3PO offers a button when Telegram supplies a confirmed photo from this mirror. Nothing is scanned or uploaded until you tap. No ZIP or new import is needed. |
-| `/settings` or `/status` | Check and change text, photo and context preferences. A switch to Codex requires confirmation. Reopen settings if a panel has expired. |
+| `/settings` or `/status` | Check the sending destination and permission, or change text, photo and context preferences. Enabling sending or switching to Codex requires confirmation. Reopen settings if a panel has expired. |
+| `/stop` | Turn off sending to the contact. The listener keeps mirroring incoming messages. |
 | **Hide original text** or **Show original text** | Choose whether to include the source below a translation. This applies to new messages, captions, history copies and text read from photos. |
-| `/offline` | Turn both Codex modes off and clear translation context. This does not stop mirroring to Telegram. |
+| `/offline` | Turn both Codex modes off and clear translation context. Sending and mirroring keep their current settings. |
 | `/codex` | Open the text opt-in. Photo settings stay separate. |
 | `/forget` | Confirm removal of cached text for this conversation. Pairing, delivery mappings and Telegram posts stay intact. |
 

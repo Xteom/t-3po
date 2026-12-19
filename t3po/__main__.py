@@ -83,7 +83,7 @@ def listen(controls, api):
             # predate startup without treating old taps as fresh cloud authorization.
             updates = api.updates(offset, timeout=0) if queued else api.updates(offset)
             for update in updates:
-                if "callback_query" in update or "message" in update:
+                if "callback_query" in update or "message" in update or "edited_message" in update:
                     # Never replay a private action after an uncertain send or an expired tap.
                     offset = update["update_id"] + 1
                 controls.handle(update, queued=queued)
@@ -102,13 +102,15 @@ def _start_listener(args, mirror, api, translate):
     from .codex import Codex
     from .context import Context
     from .controls import Controls
+    from .relay import Relay
     from .vision import PhotoText
 
     with closing(Context(PRIVATE, mirror.scope, persist=args.remember_context,
                          recent=args.recent, reply_radius=args.reply_radius,
                          retention_days=args.retention_days, max_messages=args.context_limit)) as context:
         controls = Controls(mirror, codex=Codex(), local_photo=PhotoText(MODELS / "ocr", translate),
-                            local_text=translate, context=context, text=args.codex, photos=args.codex)
+                            local_text=translate, context=context, text=args.codex, photos=args.codex,
+                            relay=Relay(mirror))
         if args.remember_context and not context.persistent:
             print("Encrypted context unavailable. Using memory for this session.", file=sys.stderr)
         text = "Codex Low" if controls.text else "offline"

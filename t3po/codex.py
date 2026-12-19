@@ -206,7 +206,8 @@ class Codex:
             if not isinstance(data, bytes):
                 raise ValueError
             result = _request({"instructions": _PHOTO}, ("original", "english"), data)
-            if bool(result["original"]) != bool(result["english"]):
+            # An untranslated transcription is still useful. Reject invented translations.
+            if result["english"] and not result["original"]:
                 raise ValueError
             return result["original"], result["english"]
         except Exception:

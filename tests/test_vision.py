@@ -14,8 +14,16 @@ from tools import install_ocr
 class PhotoTranslation(unittest.TestCase):
     def test_photo_preserves_transcription_and_english(self):
         self.translate.return_value = "Cat"
-        with patch.object(vision, "_read_text", return_value="Кіт\nMonday"):
-            self.assertEqual(self.reader.photo(b"photo"), ("Кіт\nMonday", "Cat"))
+        with patch.object(vision, "_read_text", return_value="Кіт\n\nMonday\n14:30"):
+            self.assertEqual(self.reader.photo(b"photo"), ("Кіт\n\nMonday\n14:30", "Cat\n\nMonday\n14:30"))
+        self.translate.assert_called_once_with("Кіт")
+
+    def test_photo_returns_transcription_when_translation_is_incomplete(self):
+        for failure in ("  ", RuntimeError("sensitive")):
+            self.translate.side_effect = ["Cat", failure]
+            source = "Кіт\nMonday\nДім"
+            with patch.object(vision, "_read_text", return_value=source):
+                self.assertEqual(self.reader.photo(b"photo"), (source, ""))
 
     def setUp(self):
         self.translate = Mock()

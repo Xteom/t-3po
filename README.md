@@ -51,7 +51,7 @@ New history posts and live messages use the chosen label. Your own messages use 
 
 | Original | Private mirror |
 | --- | --- |
-| Text and captions | Your wording stays intact. Your friend's Cyrillic text gets an English translation alongside the original. Commands remain text and link previews are disabled. |
+| Text and captions | Your wording stays intact. Your friend's Cyrillic text gets an English translation first, followed by the original unless you hide it. Commands remain text and link previews are disabled. |
 | Forwarded messages | **↪ Forwarded** appears below the sender when Telegram marks a message as forwarded. The label omits the original source. Replies to forwards get no label of their own unless they are also forwarded. |
 | Replies | A native reply links to a confirmed earlier copy when possible. Missing or external parents stay unlinked. |
 | Photos | Original photo with a **🔍 Read & translate** button. Use it once the listener is running. Photos over 10 MB and up to 50 MB travel as documents. |
@@ -112,9 +112,20 @@ The following Bash example starts both Codex modes on the first run. Omit `--cod
 | Tap **🔍 Read & translate** under a photo | The selected reader transcribes that photo and translates Ukrainian into English. The result replies to the photo. A cloud request contains the image and fixed instructions, without chat context or captions. |
 | Reply to an older photo with `/ocr` or 🔍 | T-3PO offers a button when Telegram supplies a confirmed photo from this mirror. Nothing is scanned or uploaded until you tap. No ZIP or new import is needed. |
 | `/settings` or `/status` | Check and change text, photo and context preferences. A switch to Codex requires confirmation. Reopen settings if a panel has expired. |
+| **Hide original text** or **Show original text** | Choose whether to include the source below a translation. This applies to new messages, captions, history copies and text read from photos. |
 | `/offline` | Turn both Codex modes off and clear translation context. This does not stop mirroring to Telegram. |
 | `/codex` | Open the text opt-in. Photo settings stay separate. |
 | `/forget` | Confirm removal of cached text for this conversation. Pairing, delivery mappings and Telegram posts stay intact. |
+
+By default, T-3PO shows both versions with a divider on its own line.
+
+```
+Good morning!
+➖➖➖➖➖
+Доброго ранку!
+```
+
+Open `/settings` and tap **Hide original text** for translation only. If a translation fails, is identical or isn't needed, the original stays visible. The choice survives restarts and affects only how new copies appear. Existing posts, photo attachments, translation providers and context settings stay unchanged.
 
 Only the paired owner can operate the controls. Start the listener before tapping. On startup, queued business messages use local processing and old taps are ignored. Queued `/offline` commands are honored. Rapid repeat taps are suppressed. If a request expires while the listener is busy, tap again. Photos attached as documents, protected or disappearing items and inaccessible posts cannot be read with the button. Existing automatic OCR replies stay untouched.
 
@@ -173,6 +184,7 @@ The optional photo reader uses Pillow, tesserocr and the [Apache-2.0 Tesseract f
 
 ## Project notes
 
+- [Translation layout and original text](docs/superpowers/specs/2026-12-19-original-text-design.md)
 - [Forwarded labels](docs/superpowers/specs/2026-12-18-forwarded-labels-design.md)
 - [Photo controls plan](docs/superpowers/plans/2026-12-18-photo-controls.md)
 - [Live translation design](docs/superpowers/specs/2026-12-18-live-translation-design.md)

@@ -4,6 +4,7 @@ from collections import Counter
 from hashlib import sha256
 from math import ceil
 
+from .display import show_original, translated_text
 from .forwarding import FORWARDED
 from .history import timeline
 from .mirror import MediaMirror, SetupError
@@ -39,32 +40,46 @@ def summary(source, entries) -> str:
             "translation and extra replies.")
 
 
-def _body(entry, translate, contact_name, previous_layout=None):
+def _body(entry, translate, contact_name, previous_layout=None, *, include_original=True):
     if entry.notice:
         return entry.label
-    lines = [entry.heading(contact_name)]
-    if entry.kind is None and entry.label:
-        lines.append(entry.label)
+
+    text = entry.text
+    english = None
     if entry.needs_translation:
         try:
-            english = translate(entry.text).strip()
-            if not english:
-                raise ValueError
+            english = translate(text).strip()
         except Exception:
-            english = "[Text translation unavailable]"
-        lines.append(english)
-    if entry.text:
-        lines.append(entry.text)
-    elif not entry.kind and not entry.label:
-        lines.append("[Unsupported message]")
-    if entry.forwarded:
-        # A confirmed pre-label main post fixes the offsets of every continuation.
-        if previous_layout is not None:
-            legacy_body = "\n".join(lines)
-            if sha256(legacy_body.encode()).digest() == previous_layout:
-                return legacy_body
-        lines.insert(1, FORWARDED)
-    return "\n".join(lines)
+            english = None
+        if not english:
+            text = "[Text translation unavailable]\n" + text
+    elif not text and not entry.kind and not entry.label:
+        text = "[Unsupported message]"
+
+    def render(content, forwarded):
+        lines = [entry.heading(contact_name)]
+        if forwarded:
+            lines.append(FORWARDED)
+        if entry.kind is None and entry.label:
+            lines.append(entry.label)
+        if content:
+            lines.append(content)
+        return "\n".join(lines)
+
+    def layouts():
+        yield render(translated_text(text, english, show_original=include_original), entry.forwarded)
+        # On resume the main post pins the offsets, even if the setting changed.
+        if english:
+            yield render(translated_text(text, english, show_original=not include_original), entry.forwarded)
+        legacy = english + "\n" + text if english else text
+        yield render(legacy, entry.forwarded)
+        if entry.forwarded:
+            yield render(legacy, False)
+
+    for body in layouts():
+        if previous_layout is None or sha256(body.encode()).digest() == previous_layout:
+            return body
+    raise SetupError("The partial item changed. Restore the same export and models before resuming.")
 
 
 class HistoryImporter(MediaMirror):
@@ -183,7 +198,8 @@ class HistoryImporter(MediaMirror):
         previous = self.db.execute(
             f"SELECT route, layout FROM history_parts WHERE {_SCOPE} AND original=? AND part='main'",
             (*self.scope, original)).fetchone()
-        body = _body(entry, self.translate, self.contact_name, previous[1] if previous else None)
+        body = _body(entry, self.translate, self.contact_name, previous[1] if previous else None,
+                     include_original=show_original(self.db, self.scope))
         layout = sha256(body.encode()).digest()
         # The confirmed main post determines how much text remains, even if a file
         # became available later or Telegram previously rejected the media.

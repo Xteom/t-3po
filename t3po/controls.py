@@ -6,6 +6,7 @@ import sys
 import time
 
 from .context import restricted
+from .display import save_show_original, show_original, translated_text
 from .mirror import largest_photo
 from .telegram import TelegramError
 
@@ -117,18 +118,28 @@ class Controls:
             return [("✓ Offline" if not active else "Offline", name + ":offline"),
                     ("✓ Codex" if active else "Codex", name + ":codex")]
 
+        originals = show_original(self.db, self.scope)
+        display_button = (("Hide original text", "original:hide") if originals else
+                          ("Show original text", "original:show"))
         self._panel(f"T-3PO settings\n\n1 · Text and captions — {label(self.text)}\n"
                     f"2 · Photos — {label(self.photos)}, only on a button tap\n"
-                    f"3 · Text context — {cache}\n\n"
+                    f"3 · Text context — {cache}\n"
+                    f"4 · Original text — {'shown' if originals else 'hidden'}\n\n"
                     "Voice and video stay local. Codex uses your ChatGPT allowance. "
                     "Reply to a photo with /ocr to request a button.",
                     [[("Text · " + title, data) for title, data in choice("text", self.text)],
                      [("Photos · " + title, data) for title, data in choice("photo", self.photos)],
                      [("Turn context off" if self.use_context else "Turn context on", "context:toggle"),
                       ("Clear context", "context:forget")],
+                     [display_button],
                      [("Use offline only", "all:offline")]])
 
     def _change(self, action):
+        if action in ("original:hide", "original:show"):
+            save_show_original(self.db, self.scope, action == "original:show")
+            self.panels.clear()
+            self._settings()
+            return
         if action == "text:codex" and not self.text:
             self._panel("Enable automatic text translation with Luna Low? OpenAI will receive new "
                         "Ukrainian texts and captions and, when context is on, excerpts from both "
@@ -255,11 +266,13 @@ class Controls:
             else:
                 self._post("Offline photo recognition is unavailable.", reply_to=target)
             return False
-        result = "Original\n" + original if original else "I couldn't find readable text in this photo."
-        if original and english and original != english:
-            result += "\n\nEnglish\n" + english
+        result = (self._translated(original, english) if original and original.strip()
+                  else "I couldn't find readable text in this photo.")
         self.mirror._reply(result, target, False)
         return True
+
+    def _translated(self, original, english):
+        return translated_text(original, english, show_original=show_original(self.db, self.scope))
 
     def _render(self, msg, queued):
         contact = msg["from"]["id"] == self.friend
@@ -287,8 +300,9 @@ class Controls:
                 english = self.local_text(source).strip()
             except Exception:
                 pass
-            english = english or "[Text translation unavailable]"
-        return "\n".join(part for part in (title, english, source) if part)
+            if not english:
+                return f"{title}\n[Text translation unavailable]\n{source}"
+        return title + "\n" + self._translated(source, english)
 
     def handle(self, update, *, queued=False):
         if "message" in update:

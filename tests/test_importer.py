@@ -5,6 +5,7 @@ import sqlite3
 import unittest
 from unittest.mock import Mock, patch
 
+from t3po.display import save_show_original
 from t3po.history import timeline
 from t3po.importer import HistoryImporter, summary
 from t3po.mirror import SetupError, paired_owner
@@ -58,7 +59,7 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(self.importer.run(s, limit=None), 4)
         self.assertEqual(self.new().run(s, limit=None), 0)
         friend = "Friend · 2024-01-01 00:00 UTC"
-        self.assertEqual(self.posts[0][0][0], friend + "\n↪ Forwarded\nHow are you?\nЯк справи?")
+        self.assertEqual(self.posts[0][0][0], friend + "\n↪ Forwarded\nHow are you?\n➖➖➖➖➖\nЯк справи?")
         self.assertEqual(self.posts[1][1]["caption"], "You · 2024-01-01 00:00 UTC\n↪ Forwarded\nCaption")
         self.assertEqual(self.posts[2][1]["caption"], "")
         self.assertEqual(self.posts[3][0][0], friend + "\n↪ Forwarded")
@@ -86,6 +87,68 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(self.posts, [((old_body[4096:],),
                                      {"silent": True, "reply_to": 101, "allow_sending_without_reply": True})])
         self.translate.assert_called_once_with(text)
+
+    def test_resumes_forwarded_caption_with_pre_divider_layout(self):
+        text = "   Підпис " * 180
+        s = source(msg(1, text, photo="caption.jpg", forwarded_from_id="channel400"))
+        old_body = "Friend · 2024-01-01 00:00 UTC\n↪ Forwarded\nHow are you?\n" + text
+        key = (9, 23, 45, 1)
+        with self.db:
+            self.db.execute("INSERT INTO media VALUES(?,?,?,?,?,0)", (*key, 101))
+            self.db.execute("INSERT INTO history_parts VALUES(?,?,?,?,?,?,?,?)",
+                            (*key, "main", 101, "photo", sha256(old_body.encode()).digest()))
+        self.assertEqual(self.new().run(s), 1)
+        self.api.send_media.assert_not_called()
+        self.api.send_text.assert_called_once_with(
+            old_body[1024:], silent=True, reply_to=101, allow_sending_without_reply=True)
+        self.translate.assert_called_once_with(text)
+
+    def test_hidden_originals_apply_to_translated_text_and_captions_only(self):
+        save_show_original(self.db, self.importer.scope, False)
+        s = source(msg(1, "Як справи?"), msg(2, "Підпис", photo="test.jpg"),
+                   msg(3, "  Привіт  "), msg(4, "Ранок"), msg(5, "Вечір"), msg(6, "Hello"))
+        self.translate.side_effect = [" How are you? ", " Caption ", "Привіт", "   ", ValueError()]
+        self.assertEqual(self.new().run(s, limit=None), 6)
+        heading = "Friend · 2024-01-01 00:00 UTC\n"
+        self.assertEqual(self.posts[0][0][0], heading + "How are you?")
+        self.assertEqual(self.posts[1][1]["caption"], heading + "Caption")
+        self.assertEqual(self.posts[2][0][0], heading + "  Привіт  ")
+        self.assertEqual(self.posts[3][0][0], heading + "[Text translation unavailable]\nРанок")
+        self.assertEqual(self.posts[4][0][0], heading + "[Text translation unavailable]\nВечір")
+        self.assertEqual(self.posts[5][0][0], heading + "Hello")
+
+    def check_resume_after_setting_change(self, show):
+        save_show_original(self.db, self.importer.scope, show)
+        text, english = "Підпис" * 100, "Translation " * 110
+        self.translate.return_value = english
+        s = source(msg(1, text, photo="test.jpg", forwarded_from="Example Source"))
+        body = "Friend · 2024-01-01 00:00 UTC\n↪ Forwarded\n" + english.strip()
+        if show:
+            body += "\n➖➖➖➖➖\n" + text
+        self.api.send_text.side_effect = TelegramRejected(403)
+        with self.assertRaises(TelegramRejected):
+            self.importer.run(s)
+        self.assertEqual(self.posts[0][1]["caption"], body[:1024])
+        save_show_original(self.db, self.importer.scope, not show)
+        self.api.send_text.side_effect = self.post
+        self.translate.return_value = "Different translation"
+        with self.assertRaisesRegex(SetupError, "changed"):
+            self.new().run(s)
+        self.assertEqual(len(self.posts), 1)
+        self.translate.return_value = english
+        self.translate.reset_mock()
+        self.assertEqual(self.new().run(s), 1)
+        self.assertEqual(self.new().run(s), 0)
+        self.translate.assert_called_once_with(text)
+        self.api.send_media.assert_called_once()
+        self.assertEqual(self.posts[1][0][0], body[1024:])
+        self.assertEqual(self.posts[1][1]["reply_to"], 101)
+
+    def test_divided_caption_resumes_after_hiding_originals(self):
+        self.check_resume_after_setting_change(True)
+
+    def test_translation_only_caption_resumes_after_showing_originals(self):
+        self.check_resume_after_setting_change(False)
 
     def test_ordered_reply_mapping_preserves_owner_text_and_rich_ukrainian(self):
         s = source(msg(5, "I am good", 23, reply_to_message_id=2),

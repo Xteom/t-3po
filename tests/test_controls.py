@@ -74,6 +74,7 @@ class ButtonTests(unittest.TestCase):
         self.api.download.assert_called_once_with("large")
         self.cloud.photo.assert_called_once_with(b"fictional")
         self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 100)
+        self.assertEqual(self.api.send_text.call_args.args[0], "Cat\n➖➖➖➖➖\nКіт")
         for part in ("Кіт", "Cat"):
             self.assertIn(part, self.api.send_text.call_args.args[0])
             self.assertNotIn(part, "\n".join(self.db.iterdump()))
@@ -176,8 +177,7 @@ class ButtonTests(unittest.TestCase):
         self.context.previous.return_value = [{"speaker": "owner", "text": "Hi there", "reply": True}]
         event = live(12, text="Добрий день!", reply_to_message={"message_id": 11})
         self.ctrl.handle(event)
-        self.assertIn("Good day!", self.api.send_text.call_args.args[0])
-        self.assertIn("Добрий день!", self.api.send_text.call_args.args[0])
+        self.assertEqual(self.api.send_text.call_args.args[0], "Friend\nGood day!\n➖➖➖➖➖\nДобрий день!")
         self.assertEqual(self.api.send_text.call_args.kwargs["reply_to"], 201)
         self.ctrl.handle(event)
         self.cloud.translate.assert_called_once_with("Добрий день!", self.context.previous.return_value)
@@ -201,7 +201,7 @@ class ButtonTests(unittest.TestCase):
                                                     "sender_user_name": "Private source"})
         self.assertTrue(self.ctrl.handle(event))
         self.assertFalse(self.ctrl.handle(event))
-        self.assertEqual(self.api.send_text.call_args.args[0], "Олена\n↪ Forwarded\nLocal\nПривіт")
+        self.assertEqual(self.api.send_text.call_args.args[0], "Олена\n↪ Forwarded\nLocal\n➖➖➖➖➖\nПривіт")
         self.offline.assert_called_once_with("Привіт")
         self.assertTrue(self.ctrl.handle(live(12, who=23, text="Hello", forwarded_from_id="user99")))
         self.assertEqual(self.api.send_text.call_args.args[0], "You\n↪ Forwarded\nHello")
@@ -294,6 +294,68 @@ class ButtonTests(unittest.TestCase):
         self.ctrl.handle(command("/offline"))
         self.ctrl.handle(tap("photo:agree", message(202)))
         self.assertFalse(self.ctrl.photos)
+
+    def test_original_text_setting_is_scoped_to_owner_panel_and_survives_restart(self):
+        self.ctrl.handle(command("/settings"))
+        self.ctrl.handle(tap("context:toggle", message(201)))
+        self.ctrl.handle(command("/settings"))
+        panel = self.api.send_text.call_args
+        self.assertIn("Original text — shown", panel.args[0])
+        self.assertIn([("Hide original text", "original:hide")], panel.kwargs["buttons"])
+        preferences = self.db.execute("SELECT * FROM preferences").fetchall()
+        self.context.reset_mock()
+        for event in (tap("original:hide", message(203), who={"id": 42}),
+                      tap("original:show", message(203)), tap("original:hide", message(999))):
+            self.assertFalse(self.ctrl.handle(event))
+        self.assertFalse(self.ctrl.handle(tap("original:hide", message(203)), queued=True))
+        self.assertTrue(self.ctrl.handle(tap("original:hide", message(203))))
+        panel = self.api.send_text.call_args
+        self.assertIn("Original text — hidden", panel.args[0])
+        self.assertIn([("Show original text", "original:show")], panel.kwargs["buttons"])
+        self.assertFalse(self.ctrl.handle(tap("original:hide", message(202))))
+        self.assertEqual(self.db.execute("SELECT * FROM preferences").fetchall(), preferences)
+        self.assertFalse(self.context.mock_calls)
+        self.assertFalse(self.cloud.mock_calls)
+        self.assertFalse(self.local.mock_calls)
+        self.offline.assert_not_called()
+        self.api.download.assert_not_called()
+        self.start()
+        self.assertFalse(self.ctrl.handle(tap("original:show", message(204))))
+        self.ctrl.handle(live(photo=PHOTO, caption="Привіт"))
+        self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Friend\nGood day!")
+        self.ctrl.handle(tap())
+        self.assertEqual(self.api.send_text.call_args.args[0], "Cat")
+        self.ctrl.handle(command("/settings"))
+        self.assertTrue(self.ctrl.handle(tap("original:show", message(206))))
+        self.ctrl.handle(live(12, caption="Привіт", document={}))
+        self.assertEqual(self.api.send_text.call_args.args[0], "Friend\nGood day!\n➖➖➖➖➖\nПривіт")
+
+    def test_hidden_original_keeps_only_available_text_and_warning_on_failure(self):
+        self.ctrl.handle(command("/settings"))
+        self.ctrl.handle(tap("original:hide", message(201)))
+        self.cloud.translate.return_value = "Кіт"
+        self.ctrl.handle(live(text=" Кіт "))
+        self.assertEqual(self.api.send_text.call_args.args[0], "Friend\n Кіт ")
+        self.cloud.translate.side_effect = RuntimeError()
+        self.offline.return_value = ""
+        self.ctrl.handle(live(12, text="Привіт"))
+        self.assertEqual(self.api.send_text.call_args.args[0],
+                         "Friend\n[Text translation unavailable]\nПривіт")
+        self.cloud.photo.return_value = ("Кіт", " ")
+        self.ctrl.handle(live(13, photo=PHOTO))
+        self.ctrl.handle(tap())
+        self.assertEqual(self.api.send_text.call_args.args[0], "Кіт")
+
+    def test_translation_only_keeps_dates_from_mixed_offline_photos(self):
+        from t3po.vision import PhotoText
+        self.ctrl.local_photo = PhotoText("unused", lambda line: "Delivery")
+        self.ctrl.handle(command("/offline"))
+        self.ctrl.handle(tap("original:hide", message(201)))
+        self.ctrl.handle(live(photo=PHOTO))
+        with patch("t3po.vision._read_text", return_value="Доставка\nMonday 14:30"):
+            self.assertTrue(self.ctrl.handle(tap()))
+        self.assertEqual(self.api.send_text.call_args.args[0], "Delivery\nMonday 14:30")
+        self.cloud.photo.assert_not_called()
 
     def test_unavailable_cached_history_never_reaches_translator(self):
         self.context.previous.side_effect = ValueError("bad encrypted row")

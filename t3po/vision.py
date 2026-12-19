@@ -96,20 +96,40 @@ class PhotoText:
 
     def translate(self, image: bytes) -> str:
         """Legacy import continuation uses just the translated lines."""
-        return self.photo(image)[1]
+        _, lines, targets = self._transcription(image)
+        return "\n".join(self._translate_lines(lines, targets))
 
-    def photo(self, image: bytes) -> tuple[str, str]:
-        """Return the transcription together with the translated Cyrillic lines."""
+    def _transcription(self, image):
         try:
             text = _read_text(self.directory, image)
             if len(text) > 16_000:
                 raise ValueError
-            lines = [line.strip() for line in text.splitlines() if re.search("[А-Яа-яІіЇїЄєҐґ]", line)]
-            if len(lines) > 256:
+            lines = text.splitlines()
+            targets = [i for i, line in enumerate(lines) if re.search("[А-Яа-яІіЇїЄєҐґ]", line)]
+            if len(targets) > 256:
                 raise ValueError
-            translated = [self.translator(_translation_input(line)).strip() for line in lines]
+            return text.strip(), lines, targets
+        except Exception:
+            raise VisionError("Could not read photo text locally.") from None
+
+    def _translate_lines(self, lines, targets):
+        try:
+            translated = [self.translator(_translation_input(lines[i].strip())).strip() for i in targets]
             if not all(translated):
                 raise ValueError
-            return text.strip(), "\n".join(translated)
+            return translated
         except Exception:
             raise VisionError("Could not translate photo text locally.") from None
+
+    def photo(self, image: bytes) -> tuple[str, str]:
+        """Keep dates, addresses and other untranslated lines in the English version."""
+        original, lines, targets = self._transcription(image)
+        if not targets:
+            return original, ""
+        try:
+            translations = self._translate_lines(lines, targets)
+        except VisionError:
+            return original, ""
+        for i, translation in zip(targets, translations):
+            lines[i] = translation
+        return original, "\n".join(lines).strip()

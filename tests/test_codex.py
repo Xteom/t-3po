@@ -165,6 +165,7 @@ class SubscriptionCli(unittest.TestCase):
         metadata.add_text("Comment", "unrelated-fixture-metadata")
         Image.new("RGB", (10, 10), "white").save(source, "PNG", pnginfo=metadata)
         for answer in ({"original": "Сніг\nлуна", "english": "Snow\necho"},
+                       {"original": "Сніг", "english": ""},
                        {"original": "", "english": ""}):
             self.configure(answer)
             self.assertEqual(codex.Codex().photo(source.getvalue()), (answer["original"], answer["english"]))

@@ -53,7 +53,7 @@ class ContextTests(unittest.TestCase):
                        {"chat": {"id": 45, "type": "group"}}, {"chat": {"id": 46, "type": "private"}},
                        {"from": {"id": 46}}, {"from": {"id": 45, "is_bot": True}},
                        {"sender_business_bot": {}}, {"self_destruct_period_seconds": 3},
-                       {"video": {"ttl_seconds": 3}}, {"ephemeral_message_id": 99}, {"date": NOW - 31 * 86400},
+                       {"sticker": {"is_view_once": True}}, {"video": {"ttl_seconds": 3}}, {"ephemeral_message_id": 99}, {"date": NOW - 31 * 86400},
                        {"business_connection_id": ""}, {"message_id": True}):
             with self.subTest(fields=fields):
                 event = msg(2, **fields)

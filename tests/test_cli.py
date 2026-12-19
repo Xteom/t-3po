@@ -141,22 +141,87 @@ class CommandTests(unittest.TestCase):
         self.pair()
         self.owner.connection.return_value = {"id": "c", "user": {"id": 23},
                                               "is_enabled": True, "user_chat_id": 23}
-        self.owner.updates.side_effect = [
+        batches = [
             [{"update_id": 10, "callback_query": {"id": "old", "data": "photo:read",
               "from": {"id": 23, "is_bot": False}, "message": {"message_id": 3, "date": 412,
               "chat": {"type": "private", "id": 23}, "from": {"id": 9, "is_bot": True}}}}],
             [{"update_id": 11, "business_message": {"chat": {"type": "private", "id": 45},
               "message_id": 12, "from": {"id": 45, "is_bot": False}, "business_connection_id": "c",
-              "date": int(time.time()) + 1, "text": "Привіт"}}], KeyboardInterrupt]
+              "date": int(time.time()) + 1, "text": "Привіт"}}]]
+        deadline = time.monotonic() + 2
+
+        def poll(offset, timeout=25):
+            if batches:
+                return batches.pop(0)
+            if self.owner.send_text.called:
+                raise KeyboardInterrupt
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.001)
+            return []
+
+        self.owner.updates.side_effect = poll
         with patch("t3po.codex.Codex") as backend:
-            backend.return_value.translate.return_value = "Hello"
+            backend.return_value.translation_request.return_value = lambda: "Hello"
             self.assertEqual(self.call("listen", "--friend-id", "45", "--consent", "--codex"), 0)
         self.owner.download.assert_not_called()
         self.owner.answer_callback.assert_called_once()
         backend.return_value.photo.assert_not_called()
-        backend.return_value.translate.assert_called_once_with("Привіт", [])
+        backend.return_value.translation_request.assert_called_once_with("Привіт", [])
+        backend.assert_called_once_with(warm=True)
+        backend.return_value.close.assert_called_once()
         self.assertIn("Hello", self.owner.send_text.call_args.args[0])
         self.assertNotIn("Привіт", self.out.getvalue())
+
+    def test_termination_closes_warm_provider_and_restores_default_handler(self):
+        import signal
+        self.pair()
+        old = signal.getsignal(signal.SIGTERM)
+        def stop(controls, api):
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            handler(signal.SIGTERM, None)
+        with patch("t3po.codex.Codex") as backend, patch.object(cli, "listen", side_effect=stop):
+            self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 0)
+        backend.return_value.close.assert_called_once()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), old)
+
+    def test_pending_work_shortens_poll_until_ordered_delivery(self):
+        controls = Mock(pending=False, poll_limit=100)
+        steps = []
+        controls.handle.side_effect = lambda *a, **k: setattr(controls, "pending", True)
+        def poll(offset, timeout=25):
+            steps.append((offset, timeout))
+            if len(steps) == 1:
+                return []
+            if len(steps) == 2:
+                return [{"update_id": 15, "business_message": {}}]
+            if len(steps) == 3:
+                controls.pending = False
+                return []
+            raise KeyboardInterrupt
+        self.owner.updates.side_effect = poll
+        with self.assertRaises(KeyboardInterrupt), redirect_stdout(self.out):
+            cli.listen(controls, self.owner)
+        self.assertEqual(steps, [(None, 0), (None, 25), (16, 1), (16, 25)])
+        self.assertGreaterEqual(controls.flush.call_count, 3)
+
+    def test_poll_limit_controls_startup_boundary_and_failed_flush_before_next_poll(self):
+        controls = Mock(pending=False, poll_limit=2)
+        steps = []
+        def poll(offset, timeout=25):
+            steps.append((offset, timeout, self.owner.update_limit, controls.flush.call_count))
+            if len(steps) == 1:
+                return [{"update_id": 1}, {"update_id": 2}]
+            if len(steps) == 2:
+                return [{"update_id": 3}]
+            raise KeyboardInterrupt
+        self.owner.updates.side_effect = poll
+        controls.flush.side_effect = [TelegramError("unconfirmed"), None, None]
+        with self.assertRaises(KeyboardInterrupt), patch.object(cli.time, "sleep"), \
+                redirect_stdout(self.out), redirect_stderr(self.out):
+            cli.listen(controls, self.owner)
+        self.assertEqual(steps, [(None, 0, 2, 0), (3, 0, 2, 2), (4, 25, 2, 3)])
+        self.assertTrue(all(c.kwargs["queued"] for c in controls.handle.call_args_list))
 
     def test_uncertain_settings_response_does_not_replay_command(self):
         self.pair()
@@ -188,7 +253,7 @@ class CommandTests(unittest.TestCase):
         old = [{"update_id": i, "edited_message": {}} for i in range(1, 102)]
         fresh = {"update_id": 102, "edited_message": {}}
         self.owner.updates.side_effect = [old[:100], old[100:], [fresh], KeyboardInterrupt]
-        controls = Mock()
+        controls = Mock(pending=False, poll_limit=100)
         def handle(update, *, queued):
             self.assertEqual(queued, update["update_id"] <= 101)
             if not queued:

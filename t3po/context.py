@@ -56,7 +56,7 @@ def _open_private(path: Path, *, create: bool):
 
 _TIMERS = ("self_destruct_period_seconds", "ttl_seconds", "message_auto_delete_timer",
            "auto_delete_time", "is_view_once", "is_paid_post")
-_MEDIA = ("photo", "video", "animation", "document", "voice", "video_note", "audio")
+_MEDIA = ("photo", "video", "animation", "document", "voice", "video_note", "audio", "sticker")
 _EXCLUDED = ("external_reply", "sender_chat", "via_bot", "sender_business_bot",
              "is_automatic_forward", "paid_media", "story", "reply_to_story",
              "ephemeral_message_id", "checklist", "guest_bot_caller_user", "guest_bot_caller_chat")

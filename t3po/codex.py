@@ -1,4 +1,4 @@
-"""One-shot translation through the user's locally signed-in Codex CLI."""
+"""Isolated translations through the locally signed-in Codex CLI."""
 from io import BytesIO
 import json
 import os
@@ -139,8 +139,11 @@ def _answer(stream, fields):
             messages.append(item["text"])
     if len(messages) != 1:
         raise ValueError
-    result = json.loads(messages[0])
-    if set(result) != set(fields):
+    return _validated(json.loads(messages[0]), fields)
+
+
+def _validated(result, fields):
+    if not isinstance(result, dict) or set(result) != set(fields):
         raise ValueError
     for field in fields:
         value = result[field]
@@ -153,7 +156,7 @@ def _answer(stream, fields):
     return result
 
 
-def _request(request, fields, photo=None):
+def _runtime():
     # The launcher may be installed with nvm. Preserve its bin directory, not the user's PATH.
     binary = shutil.which("codex")
     if not binary or not Path(binary).is_absolute():
@@ -167,10 +170,14 @@ def _request(request, fields, photo=None):
                  Path("/etc/codex/managed_config.toml")):
         if path.exists() or path.is_symlink():
             raise ValueError
+    return binary, home, os.pathsep.join((str(Path(binary).parent), os.defpath))
+
+
+def _request(request, fields, photo=None):
+    binary, home, path_env = _runtime()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="t3po-codex-") as directory:
         root = Path(directory)
-        env = {"HOME": str(home), "PATH": os.pathsep.join((str(Path(binary).parent), os.defpath)),
-               "RUST_LOG": "off"}
+        env = {"HOME": str(home), "PATH": path_env, "RUST_LOG": "off"}
         args = [binary, "--no-daemon", "exec", "--strict-config", "--ignore-user-config",
                 "--ignore-rules", "--ephemeral", "--no-subagents", "--skip-git-repo-check",
                 "--model", "gpt-6-luna", "--sandbox", "read-only", "--json"]
@@ -201,6 +208,20 @@ def _request(request, fields, photo=None):
 
 
 class Codex:
+    def __init__(self, *, warm=False, idle_seconds=600):
+        self._server = None
+        if warm:
+            from .warm_codex import WarmServer
+            self._server = WarmServer(idle_seconds)
+
+    def reset(self):
+        if self._server:
+            self._server.reset()
+
+    def close(self):
+        if self._server:
+            self._server.close()
+
     def photo(self, data: bytes) -> tuple[str, str]:
         try:
             if not isinstance(data, bytes):
@@ -214,6 +235,10 @@ class Codex:
             raise CodexError("Codex is unavailable for this photo.") from None
 
     def translate(self, text: str, context: list[dict]) -> str:
+        return self.translation_request(text, context)()
+
+    def translation_request(self, text: str, context: list[dict]):
+        """Bind a job to the current consent generation before the worker takes it."""
         try:
             if not isinstance(text, str) or not text.strip() or len(text) > 4096:
                 raise ValueError
@@ -227,9 +252,20 @@ class Codex:
                     raise ValueError
             if sum(len(entry["text"]) for entry in context) > 8000:
                 raise ValueError
-            result = _request({"instructions": _TEXT, "text": text, "context": context}, ("english",))
-            if not result["english"]:
-                raise ValueError
-            return result["english"]
+            payload = {"instructions": _TEXT, "text": text, "context": [dict(e) for e in context]}
+            generation = self._server.generation if self._server else None
         except Exception:
             raise CodexError("Codex is unavailable for this translation.") from None
+
+        def run():
+            try:
+                if self._server:
+                    return self._server.translate(payload, generation)
+                english = _request(payload, ("english",))["english"]
+                if not english:
+                    raise ValueError
+                return english
+            except Exception:
+                raise CodexError("Codex is unavailable for this translation.") from None
+
+        return run

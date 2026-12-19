@@ -1,12 +1,14 @@
 """Check one Telegram export offline and import it into your private bot chat."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 import os
 from pathlib import Path
 import secrets
+import signal
 import sqlite3
 import sys
+import threading
 import time
 
 from .archive import Archive
@@ -73,22 +75,35 @@ def listen(controls, api):
     print("Listening. Open /settings in your private bot chat. Press Ctrl+C to stop.", flush=True)
     offset = None
     queued = True
+    flush_needed = False
     purge_at = time.monotonic() + 600
     while True:
         try:
+            # If Telegram failed partway through a batch, release its ready
+            # deliveries before accepting another batch into the bounded queue.
+            if flush_needed:
+                controls.flush()
+                flush_needed = False
             if time.monotonic() >= purge_at:
                 controls.cache("purge")
                 purge_at = time.monotonic() + 600
-            # getUpdates returns up to 100 updates by default. Drain all batches that
-            # predate startup without treating old taps as fresh cloud authorization.
-            updates = api.updates(offset, timeout=0) if queued else api.updates(offset)
+            # Keep space for all new copies. Drain every full startup batch before
+            # treating incoming messages or taps as fresh authorization.
+            api.update_limit = controls.poll_limit
+            if queued:
+                updates = api.updates(offset, timeout=0)
+            elif controls.pending:
+                updates = api.updates(offset, timeout=1)
+            else:
+                updates = api.updates(offset)
+            flush_needed = True
             for update in updates:
                 if "callback_query" in update or "message" in update or "edited_message" in update:
                     # Never replay a private action after an uncertain send or an expired tap.
                     offset = update["update_id"] + 1
                 controls.handle(update, queued=queued)
                 offset = update["update_id"] + 1
-            if len(updates) < 100:
+            if len(updates) < api.update_limit:
                 queued = False
         except TelegramRateLimit as rejected:
             time.sleep(rejected.retry_after)
@@ -96,6 +111,11 @@ def listen(controls, api):
             print("Telegram request failed. Check the mirror. Unconfirmed posts will be skipped.",
                   file=sys.stderr)
             time.sleep(5)
+
+
+def _terminate_listener(signum, frame):
+    # Use the same cleanup path as Ctrl+C when a process manager stops the worker.
+    raise KeyboardInterrupt
 
 
 def _start_listener(args, mirror, api, translate):
@@ -108,15 +128,24 @@ def _start_listener(args, mirror, api, translate):
     with closing(Context(PRIVATE, mirror.scope, persist=args.remember_context,
                          recent=args.recent, reply_radius=args.reply_radius,
                          retention_days=args.retention_days, max_messages=args.context_limit)) as context:
-        controls = Controls(mirror, codex=Codex(), local_photo=PhotoText(MODELS / "ocr", translate),
+        provider = Codex(warm=True)
+        controls = Controls(mirror, codex=provider, local_photo=PhotoText(MODELS / "ocr", translate),
                             local_text=translate, context=context, text=args.codex, photos=args.codex,
-                            relay=Relay(mirror))
+                            relay=Relay(mirror), background=True)
         if args.remember_context and not context.persistent:
             print("Encrypted context unavailable. Using memory for this session.", file=sys.stderr)
         text = "Codex Low" if controls.text else "offline"
         photo = "Codex Low" if controls.photos else "offline"
         print(f"Text and captions use {text}. Photos use {photo} only after a button tap.")
-        listen(controls, api)
+        install_handler = (threading.current_thread() is threading.main_thread()
+                           and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+        with ExitStack() as shutdown:
+            if install_handler:
+                signal.signal(signal.SIGTERM, _terminate_listener)
+                shutdown.callback(signal.signal, signal.SIGTERM, signal.SIG_DFL)
+            shutdown.callback(controls.close)
+            shutdown.callback(provider.close)
+            listen(controls, api)
 
 
 def run(args):

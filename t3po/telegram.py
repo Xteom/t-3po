@@ -142,6 +142,7 @@ class Telegram:
         self._session = session
         self._token = token
         self._owner_id = owner_id
+        self.update_limit = 100
 
     @property
     def owner_id(self) -> int | None:
@@ -180,6 +181,8 @@ class Telegram:
             raise TelegramError("Invalid poll offset.")
         if type(timeout) is not int or not 0 <= timeout <= 60:
             raise TelegramError("Invalid poll timeout.")
+        if type(self.update_limit) is not int or not 1 <= self.update_limit <= 100:
+            raise TelegramError("Invalid poll limit.")
         data = {
             "timeout": timeout,
             "allowed_updates": ["message", "edited_message", "business_message", "business_connection",
@@ -187,8 +190,10 @@ class Telegram:
         }
         if offset is not None:
             data["offset"] = offset
+        if self.update_limit < 100:
+            data["limit"] = self.update_limit
         updates = self._post("getUpdates", data, wait=timeout)
-        if not isinstance(updates, list) or not all(
+        if not isinstance(updates, list) or len(updates) > self.update_limit or not all(
             isinstance(item, dict) and type(item.get("update_id")) is int for item in updates
         ):
             raise TelegramError("Invalid updates.")

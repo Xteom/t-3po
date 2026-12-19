@@ -1,6 +1,6 @@
 # T-3PO
 
-T-3PO mirrors one Telegram conversation into the paired owner's private bot chat. History import uses offline translation. The live listener supports text, photos, video and voice. Choose local or Codex translation separately for messages and photos in `/settings`. Reading an image always requires a button tap.
+T-3PO mirrors one Telegram conversation into the paired owner's private bot chat. History import uses offline translation. The live listener supports text, photos, video, voice, stickers and GIFs. Choose local or Codex translation separately for messages and photos in `/settings`. Reading an image always requires a button tap.
 
 ## First import
 
@@ -94,6 +94,8 @@ While sending is on, ordinary new messages you send to the bot go to the selecte
 - [Telegram requires an incoming message from your contact within the last 24 hours](https://core.telegram.org/bots/api#businessbotrights). Your own direct message does not reopen this window. T-3PO checks permissions before every send and reports failures privately. It skips messages older than five minutes and never queues or retries a failed or uncertain delivery. If delivery is unconfirmed, check the original chat before trying again.
 - The private pairing database stores the sending switch, connection ID, permission status, message IDs, dates, content types and delivery state. The relay stores no message bodies or files there. Your existing translation context preferences still apply to confirmed outgoing text and captions.
 
+New live stickers and animations appear in the same order as incoming text. Plain stickers appear on their own. Forwarded stickers receive a separate linked label. Animation captions follow your translation preferences. T-3PO reuses Telegram file IDs for stickers and GIFs without downloading them for OCR or speech recognition. It cannot recover a skipped update from a previous listener.
+
 Forwarded text and captions use local translation and stay out of the conversation context. The live listener skips forwarded photos, including their captions. [Telegram's forwarding metadata](https://core.telegram.org/bots/api#messageorigin) describes where a message came from and cannot reliably identify news photos. The history importer still handles exported photos separately.
 
 Agree with your contact on any cloud use before enabling it. Automatic text translation shares eligible incoming text and captions with OpenAI. When context is on, excerpts can include both participants' words. Image processing shares the entire selected photo, which can include faces or personal details. The two settings are independent. Review [Telegram's content terms](https://telegram.org/tos/content-licensing), [its business bot rules](https://telegram.org/tos/bot-developers) and [ChatGPT data controls](https://help.openai.com/en/articles/7730893-data-controls-in-chatgpt).
@@ -139,7 +141,13 @@ Only the paired owner can operate the controls. Start the listener before tappin
 
 Incoming Cyrillic texts and captions are treated as Ukrainian. T-3PO copies your own direct messages unchanged when Telegram supplies them. With Codex enabled, the model gets at most ten recent eligible messages by default. For replies it can also see the cached parent and three earlier and three later neighbors, all preceding the new message. Overlaps are removed. The combined excerpt is limited to 8,000 characters. The export never seeds the cache. Audio, including voice notes and videos, stays on the existing local speech path. Live clips over the [Telegram download limit](https://core.telegram.org/bots/api#getfile) may remain playable without translation.
 
-Text falls back to the local model if Codex fails. If both fail, the original remains visible with a notice. Failed Codex photo requests offer a separate offline retry. The CLI runs in a private temporary directory without the bot token, user config, tools or session persistence. It can decline requests on machines with global instructions, managed settings, unsupported CLI options or an unavailable login. Processing is sequential, so a slow request can delay later messages.
+#### Live translation speed
+
+The first eligible text or caption starts a private [Codex app server](https://developers.openai.com/codex/app-server/). Two translations can run at once. Each gets a new temporary conversation with only the permitted context, captured in arrival order. T-3PO holds faster results behind earlier messages so replies stay attached. You see one final translation. Private controls and outgoing messages can still be processed while translations run. Telegram pacing, tap-only photo scans and local speech processing can still delay delivery.
+
+The process stops after ten idle minutes, when you turn off text translation or clear context, and on normal listener shutdown. The next eligible request starts a fresh process. Its private temporary directory references the current user's owner-only Codex login file through a symbolic link. T-3PO never reads or copies the token. No Telegram credential, user config, tools, or previous thread history goes to the process. This requires the Codex CLI's isolated ephemeral threads and a file-based ChatGPT login. An incompatible CLI, unavailable login, rejected output or timeout causes local fallback. Unusually large bursts can also fall back to local translation to limit queued work.
+
+If both translators fail, the original remains visible with a notice. Photos still require a tap and use a separate single-use process. A failed Codex photo request offers an offline retry.
 
 #### Keeping context across restarts
 

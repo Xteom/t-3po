@@ -108,6 +108,15 @@ class TelegramTests(unittest.TestCase):
             with self.subTest(owner=owner), self.assertRaises(TelegramError):
                 Telegram(TOKEN, owner, session=self.session)
 
+    def test_limited_poll_respects_available_capacity(self):
+        self.bot.update_limit = 1
+        self.session.post.return_value = response([{"update_id": 1}])
+        self.assertEqual(self.bot.updates(None), [{"update_id": 1}])
+        self.assertEqual(self.check_post("getUpdates")["json"]["limit"], 1)
+        self.session.post.return_value = response([{"update_id": 1}, {"update_id": 2}])
+        with self.assertRaises(TelegramError):
+            self.bot.updates(None)
+
     def test_polls_with_offset_and_longer_read_timeout(self):
         updates = [{"update_id": 324, "business_message": {}},
                    {"update_id": 325, "callback_query": {}},

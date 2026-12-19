@@ -189,10 +189,40 @@ class MirrorTests(unittest.TestCase):
         self.assertIsNone(self.api.send_text.call_args.kwargs.get("reply_to"))
         self.assertIn("self-destructing voice", self.api.send_text.call_args.args[0])
 
-    def test_animated_gif_with_legacy_video_document_is_ignored(self):
+    def test_animated_gif_uses_native_id_instead_of_legacy_video_document(self):
         event = live("animation", document={"file_id": "file", "mime_type": "video/mp4"})
+        self.assertTrue(self.mirror.live(event))
         self.assertFalse(self.mirror.live(event))
+        self.api.send_media.assert_called_once_with("animation", "original", caption="",
+                                                    reply_to=None, silent=False)
+        self.api.download.assert_not_called()
+        self.speech.translate.assert_not_called()
+
+    def test_sticker_parent_must_be_a_valid_message_in_this_private_connection(self):
+        self.assertTrue(self.mirror.live(live("sticker", 1)))
+        for mid, change in enumerate(({"chat": {"id": 45, "type": "group"}},
+                                      {"chat": {"id": 90, "type": "private"}}, {"chat": None},
+                                      {"business_connection_id": "another"},
+                                      {"message_id": 2**64}), 2):
+            with self.subTest(change=change):
+                parent = {"message_id": 1, **change}
+                self.assertTrue(self.mirror.live(live("sticker", mid, reply_to_message=parent)))
+                self.assertIsNone(self.api.send_media.call_args.kwargs["reply_to"])
+
+    def test_gif_sent_as_a_document_keeps_the_native_file_type_without_speech(self):
+        event = live("document", document={"file_id": "gif", "mime_type": "image/gif"}, caption="Hi")
+        self.assertTrue(self.mirror.live(event))
+        self.api.send_media.assert_called_once_with("document", "gif", caption="Hi",
+                                                    reply_to=None, silent=False)
+        self.api.download.assert_not_called()
+        self.speech.translate.assert_not_called()
+
+    def test_live_sticker_and_animation_support_does_not_expand_media_replay(self):
+        path = self.archive({"media_type": "sticker", "file": "sticker.webp"},
+                            {"media_type": "animation", "mime_type": "video/mp4", "file": "gif.mp4"})
+        self.assertEqual(self.mirror.replay(path), 0)
         self.api.send_media.assert_not_called()
+        self.api.send_text.assert_not_called()
 
     def test_expired_connection_skipped_but_transient_errors_propagate(self):
         from t3po.telegram import ConnectionUnavailable

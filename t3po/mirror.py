@@ -1,5 +1,6 @@
 """Route one chat's messages to its paired owner. Never send as a business account."""
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -53,14 +54,17 @@ def pair(db: sqlite3.Connection, bot: int, api: Telegram, challenge: str, *, ver
 
 
 def _live_kind(msg):
+    # Telegram may supply a legacy video document alongside the native animation.
     if "animation" in msg:
-        return None
-    for kind in ("voice", "video", "video_note"):
+        return "animation" if isinstance(msg["animation"], dict) else None
+    for kind in ("sticker", "voice", "video", "video_note"):
         if isinstance(msg.get(kind), dict):
             return kind
     document = msg.get("document")
-    if isinstance(document, dict) and str(document.get("mime_type", "")).startswith("video/"):
-        return "document"
+    if isinstance(document, dict):
+        mime = document.get("mime_type")
+        if mime == "image/gif" or (isinstance(mime, str) and mime.startswith("video/")):
+            return "document"
     return None
 
 
@@ -89,6 +93,21 @@ def _export_title(item, owner, contact_name):
 def _caption(item, owner, contact_name):
     label = _export_title(item, owner, contact_name)
     return (label + "\n" + export_text(item)).strip()
+
+
+@dataclass
+class LiveCopy:
+    """Verified metadata, without the original update or its nested reply text."""
+
+    item: dict
+    kind: str
+    parent: int | None
+    forwarded_title: str
+    connection: str
+
+    @property
+    def notice(self):
+        return self_destruct_notice(self.item) is not None
 
 
 class MediaMirror:
@@ -145,52 +164,72 @@ class MediaMirror:
         ).fetchone()
         return row[0] if row else None
 
-    def _deliver(self, item, kind, parent=None, archive=None, *, render=None, unavailable_title=""):
+    def _claim(self, item):
+        if item.get("has_protected_content"):
+            return False
+        self._bind_selection()
+        # Commit before translation or Telegram. A timeout must never trigger a duplicate post.
+        with self.db:
+            claimed = self.db.execute(
+                "INSERT OR IGNORE INTO media(bot, owner, friend, original) VALUES (?,?,?,?)",
+                (*self.scope, item["id"]))
+        return bool(claimed.rowcount)
+
+    def _deliver(self, item, kind, parent=None, archive=None):
+        if not self._claim(item):
+            return False
+        return self._post_claimed(item, kind, parent, archive)
+
+    def cancel_live(self, copy):
+        """Retain the duplicate guard without flagging a deliberate skip as an uncertain send."""
+        with self.db:
+            self.db.execute("""UPDATE media SET done=1
+                WHERE (bot,owner,friend,original)=(?,?,?,?) AND mirror IS NULL""",
+                (*self.scope, copy.item["id"]))
+
+    def post_live(self, copy, caption):
+        copy.item["caption"] = caption
+        return self._post_claimed(copy.item, copy.kind, copy.parent,
+                                  forwarded_title=copy.forwarded_title)
+
+    def _post_claimed(self, item, kind, parent, archive=None, *, forwarded_title=""):
         silent = archive is not None
         original = item["id"]
         key = (*self.scope, original)
-        if item.get("has_protected_content"):
-            return False
         notice = self_destruct_notice(item)
         if silent and not notice:
             caption = _caption(item, self.owner, self.contact_name)
+        elif kind == "sticker":
+            # Telegram stickers cannot carry captions. Only a forward needs a linked label.
+            caption = forwarded_title
         else:
             caption = item.get("caption", "") if not notice else ""
-        self._bind_selection()
-        # Commit before contacting Telegram. A timeout must never trigger a duplicate post.
-        with self.db:
-            claimed = self.db.execute(
-                "INSERT OR IGNORE INTO media(bot, owner, friend, original) VALUES (?,?,?,?)", key)
-        if not claimed.rowcount:
-            return False
-        if render is not None and not notice:
-            caption = render()
         if not notice and kind != "text":
             source = archive.read(item.get("file"), 50 * 1024 * 1024) if silent else item.get("file_id")
             if not source:
                 notice = "Media unavailable. Check the original chat."
                 if silent and is_forwarded(item):
-                    unavailable_title = _export_title(item, self.owner, self.contact_name)
-                if unavailable_title:
-                    notice = unavailable_title + "\n" + notice
+                    forwarded_title = _export_title(item, self.owner, self.contact_name)
+                if forwarded_title:
+                    notice = forwarded_title + "\n" + notice
+        limit = {"text": 4096, "video_note": 0, "sticker": 0}.get(kind, 1024)
         if notice:
             posted = self._post(self.api.send_text, notice, silent=silent)
         else:
             reply = self._lookup(parent) if type(parent) is int else None
             if kind == "text":
-                posted = self._post(self.api.send_text, caption[:4096], reply_to=reply, silent=silent,
+                posted = self._post(self.api.send_text, caption[:limit], reply_to=reply, silent=silent,
                                     allow_sending_without_reply=True)
             else:
-                posted = self._post(self.api.send_media, kind, source, caption=caption[:1024],
+                posted = self._post(self.api.send_media, kind, source, caption=caption[:limit],
                                     reply_to=reply, silent=silent)
         with self.db:
             self.db.execute("UPDATE media SET mirror=? WHERE (bot,owner,friend,original)=(?,?,?,?)",
                             (posted, *key))
-        if not notice:
-            extra = caption if kind == "video_note" else caption[4096 if kind == "text" else 1024:]
-            if extra:
-                self._reply(extra, posted, silent)
-        if not notice and kind not in ("photo", "text"):
+        if not notice and len(caption) > limit:
+            self._reply(caption[limit:], posted, silent)
+        if not notice and (kind in ("voice", "video", "video_note") or
+                           (kind == "document" and item.get("media_type") != "animation")):
             try:
                 audio = source if silent else self.api.download(source)
                 translation = self.speech.translate(audio)
@@ -238,11 +277,20 @@ class MediaMirror:
 
     def live(self, update: dict, *, render=None) -> bool:
         """Verify the connection and claim a delivery before rendering any content."""
+        copy = self.claim_live(update, include_text=render is not None)
+        if copy is None:
+            return False
+        caption = copy.item.get("caption", "")
+        if render is not None and not copy.notice and copy.kind != "sticker":
+            caption = render(update["business_message"])
+        return self.post_live(copy, caption)
+
+    def claim_live(self, update: dict, *, include_text=True) -> LiveCopy | None:
         msg = update.get("business_message")
         if not isinstance(msg, dict) or msg.get("has_protected_content"):
-            return False
+            return None
         kind = _live_kind(msg)
-        if render is not None and not kind:
+        if include_text and not kind:
             if isinstance(msg.get("photo"), list):
                 kind = "photo"
             elif any(isinstance(msg.get(k), str) and msg[k].strip() for k in ("text", "caption")):
@@ -254,38 +302,47 @@ class MediaMirror:
                 or type(msg.get("message_id")) is not int or not 0 < msg["message_id"] < 2**63
                 or type(timer) is not int or timer < 0 or "sender_business_bot" in msg
                 or not self.verified_connection(msg)):
-            return False
+            return None
         expires = disappearing(msg)
         # A mirrored photo loses source forwarding and timer metadata. Apply those
         # restrictions before a copy with an interactive button can ever exist.
         if kind == "photo" and not expires and restricted(msg):
-            return False
+            return None
         item = {"id": msg["message_id"], "type": "message",
                 "self_destruct_period_seconds": 1 if expires else timer,
                 "media_type": {"voice": "voice_message", "video_note": "video_message",
-                               "text": None, "photo": None}.get(kind, "video_file")}
+                               "video": "video_file", "document": "video_file"}.get(kind)}
         if kind == "photo":
             item["photo"] = True
+        if kind == "document" and msg[kind].get("mime_type") == "image/gif":
+            # A GIF sent as a file must reuse its document ID, without a speech scan.
+            item["media_type"] = "animation"
         if not self_destruct_notice(item):
             if kind == "photo":
                 media = largest_photo(msg) or {}
             else:
                 media = msg.get(kind) if kind != "text" else {}
             item["file_id"] = media.get("file_id")
-            if render is None:
+            if not include_text:
                 item["caption"] = msg.get("caption", "")
                 label = self.live_title(msg)
                 if label:
                     item["caption"] = label + ("\n" + item["caption"] if item["caption"] else "")
         parent = msg.get("reply_to_message")
         reply = None
-        if (isinstance(parent, dict) and "external_reply" not in msg
-                and parent.get("chat", {}).get("id", self.friend) == self.friend
-                and parent.get("business_connection_id", msg["business_connection_id"])
-                    == msg["business_connection_id"]):
-            reply = parent.get("message_id")
-        return self._deliver(item, kind, reply, render=(lambda: render(msg)) if render else None,
-                             unavailable_title=self.live_title(msg) if is_forwarded(msg) else "")
+        if isinstance(parent, dict) and "external_reply" not in msg:
+            chat = parent.get("chat", msg["chat"])
+            number = parent.get("message_id")
+            connection = msg["business_connection_id"]
+            if (isinstance(chat, dict) and chat.get("type") == "private"
+                    and type(chat.get("id")) is int and chat["id"] == self.friend
+                    and parent.get("business_connection_id", connection) == connection
+                    and type(number) is int and 0 < number < 2**63):
+                reply = number
+        if not self._claim(item):
+            return None
+        return LiveCopy(item, kind, reply, self.live_title(msg) if is_forwarded(msg) else "",
+                        msg["business_connection_id"])
 
     def replay(self, path: Path, limit: int | None = None) -> int:
         """Replay only exported videos and voice notes, never text commands."""

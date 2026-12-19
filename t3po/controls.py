@@ -1,16 +1,28 @@
 """Private owner actions. Only a verified inline callback may read a photo."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 import re
 import sys
 import time
 
 from .context import restricted
 from .display import save_show_original, show_original, translated_text
-from .mirror import largest_photo
+from .mirror import LiveCopy, largest_photo
 from .telegram import TelegramError
 
 _SCOPE = "(bot,owner,friend)=(?,?,?)"
+_MAX_PENDING = 16
+
+
+@dataclass
+class _Delivery:
+    copy: LiveCopy
+    title: str = ""
+    source: str = ""
+    needs_english: bool = False
+    translation: Future | None = None
 
 
 def _human(user, owner):
@@ -32,16 +44,18 @@ class Controls:
     """Handle commands in the private mirror separately from business updates."""
 
     def __init__(self, mirror, *, codex, local_photo, local_text, context, text=False, photos=False,
-                 relay=None):
+                 relay=None, background=False):
         self.mirror, self.api, self.db = mirror, mirror.api, mirror.db
         self.scope = mirror.scope
         self.bot, self.owner, self.friend = self.scope
         self.codex, self.local_photo, self.local_text = codex, local_photo, local_text
         self.context = context
         self.relay = relay
+        self._pending = deque()
+        self._workers = ThreadPoolExecutor(max_workers=2) if background else None
         if relay is not None:
             relay.remember = self._remember_outgoing
-            relay.discard = lambda key, ids: self.cache("discard", key, ids)
+            relay.discard = self._discard
         self.cache_failed = False
         self.panels = OrderedDict()
         self.latest_panel = None
@@ -70,7 +84,9 @@ class Controls:
             return getattr(self.context, method)(*args)
         except Exception:
             # Failed storage must not suppress an already claimed mirror delivery.
-            self.cache_failed = True
+            if not self.cache_failed:
+                self.cache_failed = True
+                self._invalidate()
             print("Context unavailable. Using offline text translation. "
                   "Check storage before relying on context deletion.", file=sys.stderr)
             return None
@@ -187,6 +203,12 @@ class Controls:
             self._panel("Clear this chat’s translation context? Your mirror and pairing stay intact.",
                         [[("Clear context", "context:clear"), ("Cancel", "cancel")]])
             return
+        self._apply_preference(action)
+        self._settings()
+
+    def _apply_preference(self, action):
+        if action in ("text:offline", "all:offline", "text:agree", "context:clear", "context:toggle"):
+            self._invalidate()
         if action in ("text:offline", "all:offline"):
             self.text_since = 0
         if action in ("photo:offline", "all:offline"):
@@ -201,7 +223,6 @@ class Controls:
         self._save()
         if action in ("context:clear", "text:offline", "all:offline") or not self.use_context:
             self.cache("clear")
-        self._settings()
 
     def _offer(self, photo, *, offline=False):
         target, _ = photo
@@ -257,8 +278,14 @@ class Controls:
             self.api.answer_callback(key, "Expired. Open /settings again.")
             return False
         if data in self.panels.get(number, ()):
+            # Honor a verified opt-out even if Telegram can no longer acknowledge the tap.
+            if (data in ("text:offline", "photo:offline", "all:offline", "context:clear")
+                    or (data == "context:toggle" and self.use_context)):
+                self._apply_preference(data)
+                self.api.answer_callback(key, "Settings")
+                self._settings()
+                return True
             if data == "relay:off" and self.relay is not None:
-                # An expired callback must never leave delivery enabled.
                 self.relay.set_enabled(False)
             self.api.answer_callback(key, "Settings")
             self.panels.pop(number)
@@ -325,26 +352,93 @@ class Controls:
         if self.use_context and isinstance(source, str) and source.strip() and self._text_eligible(msg):
             self.cache("remember", msg)
 
-    def _render(self, msg, queued):
-        contact = msg["from"]["id"] == self.friend
+    @property
+    def pending(self):
+        return bool(self._pending)
+
+    @property
+    def poll_limit(self):
+        # At capacity still accept one update, so a stop or deletion can get through.
+        return max(1, _MAX_PENDING - len(self._pending))
+
+    def _invalidate(self):
+        # Discard completed results too. They may depend on context that just expired.
+        for delivery in self._pending:
+            if delivery.translation is not None:
+                delivery.translation.cancel()
+                delivery.translation = None
+        if self._workers is not None:
+            try:
+                self.codex.reset()
+            except Exception:
+                # Do not let process cleanup prevent saving an opt-out or purging
+                # context. Keep subsequent text processing local until restart.
+                self.cache_failed = True
+                print("Translation reset failed. Using offline text until restart.", file=sys.stderr)
+
+    def _discard(self, connection, ids):
+        removed = {n for n in ids if type(n) is int and 0 < n < 2**63}
+        if removed and any(d.copy.connection == connection for d in self._pending):
+            # Later requests may have captured an excerpt of a changed message.
+            self._invalidate()
+            for delivery in list(self._pending):
+                copy = delivery.copy
+                if copy.connection == connection and copy.item["id"] in removed:
+                    self._pending.remove(delivery)
+                    self.mirror.cancel_live(copy)
+        self.cache("discard", connection, ids)
+
+    def close(self):
+        self._pending.clear()
+        if self._workers is not None:
+            self._workers.shutdown(cancel_futures=True)
+
+    def _prepare(self, copy, msg, queued):
+        delivery = _Delivery(copy)
+        if copy.notice or copy.kind == "sticker":
+            return delivery
         source = msg.get("text") or msg.get("caption")
         if not isinstance(source, str) or not source.strip():
-            return self.mirror.live_title(msg, include_sender="photo" in msg)
-        title = self.mirror.live_title(msg, include_sender=True)
-        eligible = not queued and self._text_eligible(msg)
-        needs_english = contact and re.search("[А-Яа-яІіЇїЄєҐґ]", source)
-        english = ""
-        if eligible:
+            delivery.title = self.mirror.live_title(msg, include_sender="photo" in msg)
+            return delivery
+        delivery.source = source
+        delivery.title = self.mirror.live_title(msg, include_sender=True)
+        delivery.needs_english = (msg["from"]["id"] == self.friend
+                                  and bool(re.search("[А-Яа-яІіЇїЄєҐґ]", source)))
+        if queued or not self._text_eligible(msg):
+            return delivery
+        # Snapshot before remembering this turn. The next arrival must already see it.
+        previous = None
+        if delivery.needs_english:
+            previous = self.cache("previous", msg) if self.use_context else []
+        if previous is not None and self._workers is None:
             try:
-                if needs_english:
-                    previous = self.cache("previous", msg) if self.use_context else []
-                    if previous is not None:
-                        english = self.codex.translate(source, previous).strip()
+                delivery.translation = Future()
+                delivery.translation.set_result(self.codex.translate(source, previous))
             except Exception:
-                english = ""
-            if self.use_context and not self.cache_failed:
-                self.cache("remember", msg)
-        if needs_english and not english:
+                delivery.translation = None
+        if self.use_context and not self.cache_failed:
+            self.cache("remember", msg)
+        if (previous is not None and self._workers is not None and not self.cache_failed
+                and len(self._pending) < _MAX_PENDING):
+            try:
+                request = self.codex.translation_request(source, previous)
+                delivery.translation = self._workers.submit(request)
+            except Exception:
+                delivery.translation = None
+        return delivery
+
+    def _render(self, delivery):
+        title, source = delivery.title, delivery.source
+        if not source:
+            return title
+        english = ""
+        if delivery.translation is not None:
+            try:
+                english = delivery.translation.result().strip()
+            except Exception:
+                pass
+        if delivery.needs_english and not english:
             try:
                 english = self.local_text(source).strip()
             except Exception:
@@ -352,6 +446,26 @@ class Controls:
             if not english:
                 return f"{title}\n[Text translation unavailable]\n{source}"
         return title + "\n" + self._translated(source, english)
+
+    def _post_next(self):
+        # Pop before sending so an unconfirmed Telegram operation can never be retried.
+        delivery = self._pending.popleft()
+        self.mirror.post_live(delivery.copy, self._render(delivery))
+
+    def flush(self):
+        # Apply the whole poll (including deletions and opt-outs) before posting.
+        while self._pending:
+            translation = self._pending[0].translation
+            if translation is not None and not translation.done():
+                if len(self._pending) <= _MAX_PENDING:
+                    break
+                # Never stall owner controls behind a full queue of slow jobs.
+                translation.cancel()
+                self._pending[0].translation = None
+            self._post_next()
+            if self.mirror.interval and len(self._pending) <= _MAX_PENDING:
+                # Give the listener a chance to handle private actions between paced posts.
+                break
 
     def handle(self, update, *, queued=False):
         if "message" in update:
@@ -361,8 +475,15 @@ class Controls:
             return self.relay is not None and self.relay.handle(msg, queued=queued)
         if self.relay is not None and "edited_message" in update:
             return self.relay.handle(update["edited_message"], queued=queued, edited=True)
-        if self.relay is not None and isinstance(update.get("business_connection"), dict):
-            self.relay.connection_update(update["business_connection"])
+        connection = update.get("business_connection")
+        if isinstance(connection, dict):
+            if connection.get("is_enabled") is False:
+                key = connection.get("id")
+                ids = [d.copy.item["id"] for d in self._pending if d.copy.connection == key]
+                if ids:
+                    self._discard(key, ids)
+            if self.relay is not None:
+                self.relay.connection_update(connection)
             return False
         if isinstance(update.get("callback_query"), dict):
             return self._callback(update["callback_query"], queued)
@@ -371,8 +492,16 @@ class Controls:
             if isinstance(event, dict) and self.mirror.verified_connection(event):
                 ids = event.get("message_ids", [event.get("message_id")])
                 if isinstance(ids, list):
-                    self.cache("discard", event["business_connection_id"], ids)
+                    self._discard(event["business_connection_id"], ids)
                     if name == "deleted_business_messages" and self.relay is not None:
                         self.relay.deleted(ids)
                 return False
-        return self.mirror.live(update, render=lambda msg: self._render(msg, queued))
+        if "business_message" not in update:
+            return False
+        copy = self.mirror.claim_live(update)
+        if copy is None:
+            return False
+        self._pending.append(self._prepare(copy, update["business_message"], queued))
+        if self._workers is None:
+            self.flush()
+        return True

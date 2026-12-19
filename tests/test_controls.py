@@ -481,11 +481,21 @@ class ButtonTests(unittest.TestCase):
         self.assertIn("Local", self.api.send_text.call_args.args[0])
         self.cloud.translate.assert_not_called()
 
+    def test_animation_keeps_translated_caption_and_display_preference(self):
+        self.ctrl.handle(command("/settings"))
+        self.ctrl.handle(tap("original:hide", message(201)))
+        self.ctrl.handle(live(animation={"file_id": "gif"}, caption="Привіт"))
+        self.api.send_media.assert_called_once_with("animation", "gif", caption="Friend\nGood day!",
+                                                    reply_to=None, silent=False)
+        self.cloud.translate.assert_called_once_with("Привіт", [])
+        self.cloud.photo.assert_not_called()
+        self.api.download.assert_not_called()
+
     def test_other_eligible_captions_are_text_only(self):
-        for n, kind in enumerate(("animation", "document", "audio"), 15):
+        for n, kind in enumerate(("document", "audio"), 15):
             self.ctrl.handle(live(n, caption="Привіт", **{kind: {"file_id": "not_read"}}))
-        self.assertEqual(self.cloud.translate.call_count, 3)
-        self.assertEqual(self.api.send_text.call_count, 3)
+        self.assertEqual(self.cloud.translate.call_count, 2)
+        self.assertEqual(self.api.send_text.call_count, 2)
         self.api.send_media.assert_not_called()
         self.api.download.assert_not_called()
         self.cloud.photo.assert_not_called()

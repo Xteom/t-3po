@@ -11,7 +11,7 @@ from t3po.context import Context
 from t3po.controls import Controls
 from t3po.mirror import MediaMirror, paired_owner
 from t3po.relay import Relay
-from t3po.telegram import TelegramError
+from t3po.telegram import TelegramError, TelegramRejected
 
 
 def live(mid, text=None, who=45, **fields):
@@ -102,6 +102,113 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.started.wait(1))
         self.assertTrue(self.ctrl.pending)
         self.assertEqual(self.mirror.incomplete(), 1)
+
+    def album(self, mid, group="album", **extra):
+        photo = [dict(PHOTO[0], file_id=f"photo_{mid}")]
+        return live(mid, photo=photo, media_group_id=group, **extra)
+
+    def test_ten_album_members_flush_immediately_without_waiting_for_more(self):
+        self.api.send_photo_album.return_value = list(range(400, 410))
+        for mid in range(10):
+            self.ctrl.handle(self.album(mid + 1))
+        self.ctrl.flush()
+        self.assertFalse(self.ctrl.pending)
+        self.api.send_photo_album.assert_called_once()
+        self.assertEqual(len(self.api.send_photo_album.call_args.args[0]), 10)
+        self.api.send_media.assert_not_called()
+        self.assertEqual(self.mirror.incomplete(), 0)
+
+    def test_album_waits_for_all_captions_and_replies_link_in_both_directions(self):
+        self.ctrl.handle(live(1, "Parent"))
+        self.ctrl.handle(self.album(2, reply_to_message={"message_id": 1}))
+        self.ctrl.handle(self.album(3, caption="Раз"))
+        self.assertTrue(self.started.wait(1))
+        self.ctrl.handle(self.album(4, caption="x" * 1026))
+        self.ctrl.handle(self.album(5))
+        self.ctrl.handle(live(6, "Later", reply_to_message={"message_id": 3}))
+        self.api.send_photo_album.return_value = [300, 304, 307, 311]
+        self.ctrl.flush()
+        self.assertEqual(len(self.posts), 1)
+        self.api.send_photo_album.assert_not_called()
+        self.release.set()
+        self.drain()
+        self.api.send_photo_album.assert_called_once_with([
+            ("photo_2", ""), ("photo_3", "English 1\n➖➖➖➖➖\nРаз"),
+            ("photo_4", "x" * 1024), ("photo_5", "")], reply_to=201)
+        self.assertEqual(self.posts[1], ("xx", {"reply_to": 307, "silent": False}))
+        self.assertEqual(self.posts[2][1]["reply_to"], 304)
+        self.assertEqual(self.mirror.incomplete(), 0)
+
+    def test_distinct_albums_senders_and_standalone_photos_never_combine(self):
+        for mid in range(1, 5):
+            self.ctrl.handle(self.album(mid, "first" if mid < 3 else "second"))
+        for mid in (5, 6):
+            self.ctrl.handle(self.album(mid, "second", who=23))
+        for mid in range(7, 11):
+            self.ctrl.handle(live(mid, photo=PHOTO))
+        self.ctrl.flush()
+        self.api.send_photo_album.assert_not_called()
+        self.assertEqual(self.api.send_media.call_count, 10)
+
+    def test_album_overflow_failure_keeps_routes_and_delivers_other_long_captions(self):
+        self.api.send_photo_album.return_value = [301, 302, 305, 306]
+        self.mirror.on_live_copy = Mock()
+        self.api.send_text.side_effect = [TelegramRejected(400), 307, 308]
+        for mid, caption in enumerate(("A" * 1025, "", "B" * 1026, ""), 1):
+            self.ctrl.handle(self.album(mid, caption=caption))
+        self.ctrl.handle(live(5, "Later"))
+        with self.assertRaises(TelegramRejected):
+            self.ctrl.flush()
+        self.assertEqual([c.args for c in self.mirror.on_live_copy.call_args_list],
+                         [(1, 301), (2, 302), (3, 305), (4, 306)])
+        self.assertEqual(self.db.execute("SELECT mirror,done FROM media WHERE original<5 ORDER BY original").fetchall(),
+                         [(301, 0), (302, 1), (305, 1), (306, 1)])
+        self.api.send_text.assert_called_with("BB", reply_to=305, silent=False)
+        self.ctrl.flush()
+        self.api.send_photo_album.assert_called_once()
+        self.api.send_media.assert_not_called()
+        self.assertEqual(self.mirror.incomplete(), 1)
+
+    def test_album_deletion_and_protected_photo_do_not_count_toward_grid(self):
+        for mid in range(1, 5):
+            self.ctrl.handle(self.album(mid))
+        self.assertFalse(self.ctrl.handle(self.album(5, has_protected_content=True)))
+        self.ctrl.handle({"deleted_business_messages": {"business_connection_id": "abc",
+                          "chat": {"id": 45, "type": "private"}, "message_ids": [2]}})
+        self.ctrl.handle(live(6, "Next"))
+        self.ctrl.flush()
+        self.api.send_photo_album.assert_not_called()
+        self.assertEqual([call.args[1] for call in self.api.send_media.call_args_list],
+                         ["photo_1", "photo_3", "photo_4"])
+        self.assertEqual(self.mirror.incomplete(), 0)
+
+    def test_uncertain_album_is_not_replayed_or_retried_as_singles(self):
+        self.api.send_photo_album.side_effect = TelegramError()
+        for mid in range(1, 5):
+            self.ctrl.handle(self.album(mid))
+        self.ctrl.handle(live(5, "Next"))
+        with self.assertRaises(TelegramError):
+            self.ctrl.flush()
+        self.ctrl.flush()
+        for mid in range(1, 5):
+            self.assertFalse(self.ctrl.handle(self.album(mid)))
+        self.api.send_photo_album.assert_called_once()
+        self.api.send_media.assert_not_called()
+        self.assertEqual(self.posts[0][0], "Friend\nNext")
+        self.assertEqual(self.mirror.incomplete(), 4)
+
+    def test_definitely_rejected_album_falls_back_to_buttonless_copies_in_order(self):
+        self.api.send_photo_album.side_effect = TelegramRejected(400)
+        for mid in range(1, 5):
+            self.ctrl.handle(self.album(mid))
+        self.ctrl.handle(live(5, "Next"))
+        self.ctrl.flush()
+        self.api.send_photo_album.assert_called_once()
+        self.assertEqual([c.args[1] for c in self.api.send_media.call_args_list],
+                         ["photo_1", "photo_2", "photo_3", "photo_4"])
+        self.assertTrue(all(c.kwargs["photo_button"] is False for c in self.api.send_media.call_args_list))
+        self.assertEqual(self.posts[-1][0], "Friend\nNext")
+        self.assertEqual(self.mirror.incomplete(), 0)
 
     def test_concurrent_caption_sees_first_message_and_replies_after_parent_posts(self):
         self.slow()

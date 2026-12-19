@@ -3,6 +3,7 @@
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 import re
 import sys
 import time
@@ -10,10 +11,12 @@ import time
 from .context import restricted
 from .display import save_show_original, show_original, translated_text
 from .mirror import LiveCopy, largest_photo
-from .telegram import TelegramError
+from .telegram import MAX_ALBUM_SIZE, TelegramError
 
 _SCOPE = "(bot,owner,friend)=(?,?,?)"
 _MAX_PENDING = 16
+_GRID_THRESHOLD = 4
+_ALBUM_WAIT = 1.0
 
 
 @dataclass
@@ -23,6 +26,8 @@ class _Delivery:
     source: str = ""
     needs_english: bool = False
     translation: Future | None = None
+    album: tuple[str, int, str] | None = None
+    collect_until: float = 0.0
 
 
 def _human(user, owner):
@@ -409,6 +414,10 @@ class Controls:
         delivery = _Delivery(copy)
         if copy.notice or copy.kind == "sticker":
             return delivery
+        group = msg.get("media_group_id")
+        if copy.item.get("album_photo") and copy.item.get("file_id") and isinstance(group, str):
+            delivery.album = (copy.connection, msg["from"]["id"], group)
+            delivery.collect_until = time.monotonic() + _ALBUM_WAIT
         source = msg.get("text") or msg.get("caption")
         has_text = isinstance(source, str) and bool(source.strip())
         if not copy.item.get("album_photo"):
@@ -461,22 +470,55 @@ class Controls:
                 return f"{prefix}[Text translation unavailable]\n{source}"
         return prefix + self._translated(source, english)
 
-    def _post_next(self):
+    def _next_batch(self):
+        """Wait for one quiet poll at the tail, never joining unrelated deliveries."""
+        first = self._pending[0]
+        batch = [first]
+        if first.album is None:
+            return batch
+        parent = first.copy.parent
+        for other in islice(self._pending, 1, MAX_ALBUM_SIZE):
+            if other.album != first.album:
+                break
+            # Telegram may attach the reply only to the first member of an album.
+            if other.copy.parent and parent and other.copy.parent != parent:
+                break
+            parent = parent or other.copy.parent
+            batch.append(other)
+        if (len(batch) == len(self._pending) and len(batch) < MAX_ALBUM_SIZE
+                and time.monotonic() < batch[-1].collect_until):
+            return []
+        return batch if len(batch) >= _GRID_THRESHOLD else [first]
+
+    def _post_next(self, batch):
         # Pop before sending so an unconfirmed Telegram operation can never be retried.
-        delivery = self._pending.popleft()
-        self.mirror.post_live(delivery.copy, self._render(delivery))
+        for _ in batch:
+            self._pending.popleft()
+        if len(batch) == 1:
+            delivery = batch[0]
+            self.mirror.post_live(delivery.copy, self._render(delivery))
+        elif not self.mirror.post_live_album([(d.copy, self._render(d)) for d in batch]):
+            # A definite album rejection is safe to retry as ordinary, paced copies.
+            for delivery in batch:
+                delivery.album = None
+            self._pending.extendleft(reversed(batch))
 
     def flush(self):
         # Apply the whole poll (including deletions and opt-outs) before posting.
         while self._pending:
-            translation = self._pending[0].translation
-            if translation is not None and not translation.done():
+            batch = self._next_batch()
+            if not batch:
+                break
+            for delivery in batch:
+                translation = delivery.translation
+                if translation is None or translation.done():
+                    continue
                 if len(self._pending) <= _MAX_PENDING:
-                    break
+                    return
                 # Never stall owner controls behind a full queue of slow jobs.
                 translation.cancel()
-                self._pending[0].translation = None
-            self._post_next()
+                delivery.translation = None
+            self._post_next(batch)
             if self.mirror.interval and len(self._pending) <= _MAX_PENDING:
                 # Give the listener a chance to handle private actions between paced posts.
                 break

@@ -205,6 +205,41 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(steps, [(None, 0), (None, 25), (16, 1), (16, 25)])
         self.assertGreaterEqual(controls.flush.call_count, 3)
 
+    def test_listener_collects_split_album_and_returns_to_long_polling(self):
+        self.pair()
+        self.owner.connection.return_value = {"id": "c", "user": {"id": 23},
+                                              "is_enabled": True, "user_chat_id": 23}
+        self.owner.send_photo_album.return_value = [101, 102, 103, 104]
+        photos = [{"update_id": n, "business_message": {
+            "message_id": n, "media_group_id": "album", "business_connection_id": "c",
+            "from": {"id": 45, "is_bot": False}, "chat": {"type": "private", "id": 45},
+            "photo": [{"file_id": f"image_{n}", "width": 100, "height": 80}]}}
+            for n in range(1, 5)]
+        steps = []
+
+        def poll(offset, timeout=25):
+            steps.append((offset, timeout))
+            if len(steps) == 1:
+                return []
+            if len(steps) == 2:
+                return photos[:2]
+            if len(steps) == 3:
+                return photos[2:]
+            if len(steps) == 4:
+                self.owner.send_photo_album.assert_not_called()
+                clock.return_value += 1.1
+                return []
+            raise KeyboardInterrupt
+
+        self.owner.updates.side_effect = poll
+        with patch.object(cli.time, "monotonic", return_value=1000) as clock:
+            self.assertEqual(self.call("listen", "--friend-id", "45", "--consent"), 0)
+        self.assertEqual(steps, [(None, 0), (None, 25), (3, 1), (5, 1), (5, 25)])
+        self.owner.send_photo_album.assert_called_once_with(
+            [(f"image_{n}", "") for n in range(1, 5)], reply_to=None)
+        self.owner.send_media.assert_not_called()
+        self.owner.download.assert_not_called()
+
     def test_poll_limit_controls_startup_boundary_and_failed_flush_before_next_poll(self):
         controls = Mock(pending=False, poll_limit=2)
         steps = []

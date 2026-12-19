@@ -17,7 +17,8 @@ _MEDIA = {
     "voice": ("sendVoice", "voice.ogg", "audio/ogg"),
     "document": ("sendDocument", "document.bin", "application/octet-stream"),
 }
-_SEND_METHODS = {"sendMessage", *(entry[0] for entry in _MEDIA.values())}
+_SEND_METHODS = {"sendMessage", "sendMediaGroup", *(entry[0] for entry in _MEDIA.values())}
+MAX_ALBUM_SIZE = 10
 _DESTINATION_FIELDS = {"chat_id", "business_connection_id", "ephemeral_message_parameters"}
 
 
@@ -246,10 +247,23 @@ class Telegram:
             if allow_sending_without_reply:
                 data["reply_parameters"]["allow_sending_without_reply"] = True
         result = self._post(method, data, files=files)
+        if method == "sendMediaGroup":
+            if not isinstance(result, list) or len(result) != len(data["media"]):
+                raise TelegramError("Telegram did not confirm the entire album.")
+            ids = [self._owner_message_id(part) for part in result]
+            group = result[0].get("media_group_id")
+            if (len(set(ids)) != len(ids) or not isinstance(group, str) or not group
+                    or any(part.get("media_group_id") != group for part in result)):
+                raise TelegramError("Inconsistent Telegram album confirmation.")
+            return ids
+        return self._owner_message_id(result)
+
+    def _owner_message_id(self, result):
         chat = result.get("chat") if isinstance(result, dict) else None
         if not (isinstance(chat, dict) and chat.get("type") == "private"
                 and type(chat.get("id")) is int and chat["id"] == self.owner_id
-                and "business_connection_id" not in result and _positive(result.get("message_id"))):
+                and "business_connection_id" not in result and _positive(result.get("message_id"))
+                and result["message_id"] < 2**63):
             raise TelegramError("Telegram did not confirm delivery to the owner.")
         return result["message_id"]
 
@@ -262,6 +276,24 @@ class Telegram:
             data["reply_markup"] = _callback_markup(buttons)
         return self._send("sendMessage", data, reply_to, silent,
                           allow_sending_without_reply=allow_sending_without_reply)
+
+    def send_photo_album(self, photos: list[tuple[str, str]], *, reply_to: int | None = None) -> list[int]:
+        """Copy Telegram photos into the owner's chat, returning one ID per photo in order."""
+        if not isinstance(photos, list) or not 2 <= len(photos) <= MAX_ALBUM_SIZE:
+            raise TelegramError("Invalid Telegram album size.")
+        media = []
+        for part in photos:
+            if not isinstance(part, tuple) or len(part) != 2:
+                raise TelegramError("Invalid album photo.")
+            source, caption = part
+            if not isinstance(caption, str) or len(caption) > 1024:
+                raise TelegramError("Invalid album caption.")
+            item = {"type": "photo", "media": _file_id(source)}
+            if caption:
+                item["caption"] = caption
+            media.append(item)
+        return self._send("sendMediaGroup", {"media": media}, reply_to, False,
+                          allow_sending_without_reply=True)
 
     def send_media(self, kind: str, source: str | bytes, *, caption: str = "",
                    reply_to: int | None = None, silent: bool = False, photo_button: bool = True) -> int:

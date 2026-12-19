@@ -116,7 +116,9 @@ The following Bash example starts both Codex modes on the first run. Omit `--cod
 
 #### In your private bot chat
 
-New Telegram album photos arrive as individual copies without sender labels or buttons. Written captions and their translations stay with the photo. Reply to the photo you want with **`/ocr`** to scan just that image immediately. Standalone photos keep their sender label and button, even if several arrive close together. Existing posts stay unchanged.
+**Four or more photos from the same incoming Telegram album appear in a grid.** T-3PO waits about a second for consecutive photos in that album, up to [Telegram’s limit of ten](https://core.telegram.org/bots/api#sendmediagroup). One to three appear separately. Standalone photos keep their sender label and button, even if several arrive close together. Existing posts stay unchanged.
+
+Album photos have no sender labels or buttons. Written captions and translations stay with their photos. Reply to a particular photo with **`/ocr`** to scan just that image immediately. If Telegram rejects the album format or size, T-3PO tries individual copies. If delivery is uncertain, it skips automatic retries to avoid duplicates.
 
 | Action | What happens |
 | --- | --- |

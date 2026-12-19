@@ -65,6 +65,8 @@ class TelegramTests(unittest.TestCase):
             ("sendMessage", {"chat_id": 444}),
             ("sendMessage", {"chat_id": OWNER, "business_connection_id": "other"}),
             ("sendPhoto", {"ephemeral_message_parameters": {"receiver_user_id": 444}}),
+            ("sendMediaGroup", {"business_connection_id": "other"}),
+            ("sendMediaGroup", {"chat_id": 444}),
             ("forwardMessage", {"chat_id": OWNER}),
             ("sendAudio", {"business_connection_id": "other"}),
             ("editMessageText", {"message_id": 3}),
@@ -326,6 +328,44 @@ class TelegramTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(TelegramError):
                 self.bot.send_text("test", reply_to=value)
         self.session.post.assert_not_called()
+
+    def test_album_sends_file_ids_in_order_to_owner_with_one_reply(self):
+        ids = [37, 41, 42, 43]
+        self.session.post.return_value = response([dict(SENT, message_id=n, media_group_id="grid") for n in ids])
+        photos = [("one", "Caption"), ("two", ""), ("three", ""), ("four", "Last")]
+        self.assertEqual(self.bot.send_photo_album(photos, reply_to=18), ids)
+        self.session.post.assert_called_once()
+        self.assertEqual(self.check_post("sendMediaGroup")["json"], {
+            "chat_id": OWNER, "disable_notification": False,
+            "reply_parameters": {"message_id": 18, "allow_sending_without_reply": True},
+            "media": [{"type": "photo", "media": "one", "caption": "Caption"},
+                      {"type": "photo", "media": "two"},
+                      {"type": "photo", "media": "three"},
+                      {"type": "photo", "media": "four", "caption": "Last"}]})
+        self.session.get.assert_not_called()
+
+    def test_album_rejects_bad_requests_before_http(self):
+        photos = [("one", "")] * 4
+        for bad in ([], photos[:1], photos * 3, photos + [("https://invalid", "")],
+                    photos + [("two", "x" * 1025)], photos + [("three", None)], photos + [{}]):
+            with self.subTest(bad=bad), self.assertRaises(TelegramError):
+                self.bot.send_photo_album(bad)
+        with self.assertRaises(TelegramError):
+            self.bot.send_photo_album(photos, reply_to=True)
+        with self.assertRaises(TelegramError):
+            Telegram(TOKEN, session=self.session).send_photo_album(photos)
+        self.session.post.assert_not_called()
+
+    def test_album_rejects_partial_duplicate_or_foreign_confirmation(self):
+        good = [dict(SENT, message_id=n, media_group_id="grid") for n in range(37, 41)]
+        for result in (None, SENT, good[:3], good + good[:1], good[:3] + [good[0]],
+                       good[:3] + [dict(good[-1], chat={"id": 45, "type": "private"})],
+                       good[:3] + [dict(good[-1], business_connection_id="other")],
+                       good[:3] + [dict(good[-1], message_id=0)],
+                       good[:3] + [dict(good[-1], media_group_id="different")]):
+            self.session.post.return_value = response(result)
+            with self.subTest(result=result), self.assertRaises(TelegramError):
+                self.bot.send_photo_album([("one", "")] * 4)
 
     def test_photo_button_can_be_omitted_without_affecting_later_photos(self):
         self.session.post.return_value = response(SENT)

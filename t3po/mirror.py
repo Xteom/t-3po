@@ -15,7 +15,7 @@ from .contacts import saved_label
 from .context import disappearing, restricted
 from .forwarding import FORWARDED, is_forwarded
 from .speech import SpeechError, UkrainianSpeech
-from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit
+from .telegram import ConnectionUnavailable, Telegram, TelegramError, TelegramRateLimit, TelegramRejected
 
 
 class SetupError(Exception):
@@ -191,6 +191,47 @@ class MediaMirror:
         copy.item["caption"] = caption
         return self._post_claimed(copy.item, copy.kind, copy.parent,
                                   forwarded_title=copy.forwarded_title)
+
+    def post_live_album(self, entries: list[tuple[LiveCopy, str]]) -> bool:
+        """Post claimed photos together. Only an explicit rejection permits individual copies."""
+        parent = next((copy.parent for copy, _ in entries if copy.parent), None)
+        reply = self._lookup(parent) if parent else None
+        photos = [(copy.item["file_id"], caption[:1024]) for copy, caption in entries]
+        try:
+            posted = self._post(self.api.send_photo_album, photos, reply_to=reply)
+        except TelegramRejected as rejected:
+            if rejected.code in (400, 413):
+                return False
+            raise
+
+        # Save all IDs before sending any overflow. Each long caption finishes
+        # independently, just as it would for a standalone photo.
+        confirmed = list(zip(posted, entries, strict=True))
+        with self.db:
+            self.db.executemany("""UPDATE media SET mirror=?, done=?
+                WHERE (bot,owner,friend,original)=(?,?,?,?)""",
+                ((mid, len(caption) <= 1024, *self.scope, copy.item["id"])
+                 for mid, (copy, caption) in confirmed))
+        if self.on_live_copy:
+            for mid, (copy, _) in confirmed:
+                self.on_live_copy(copy.item["id"], mid)
+        failed = None
+        for mid, (copy, caption) in confirmed:
+            if len(caption) <= 1024:
+                continue
+            try:
+                self._reply(caption[1024:], mid, False)
+            except TelegramError as error:
+                if isinstance(error, TelegramRateLimit):
+                    self.next_post = time.monotonic() + error.retry_after
+                failed = error
+                continue
+            with self.db:
+                self.db.execute("UPDATE media SET done=1 WHERE (bot,owner,friend,original)=(?,?,?,?)",
+                                (*self.scope, copy.item["id"]))
+        if failed:
+            raise failed
+        return True
 
     def _post_claimed(self, item, kind, parent, archive=None, *, forwarded_title=""):
         silent = archive is not None

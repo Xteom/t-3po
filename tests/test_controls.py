@@ -144,6 +144,7 @@ class ButtonTests(unittest.TestCase):
 
     def test_ocr_uses_the_current_offline_reader(self):
         self.ctrl.handle(live(photo=PHOTO, media_group_id="album"))
+        self.finish_album()
         self.ctrl.handle(command("/offline"))
         self.ctrl.handle(command("/ocr", date=int(time.time()), reply_to_message=message(photo=PHOTO)))
         self.local.photo.assert_called_once_with(b"fictional")
@@ -585,6 +586,10 @@ class ButtonTests(unittest.TestCase):
                 result = True
             elif method == "getFile":
                 result = {"file_path": "photos/image.jpg", "file_size": 4}
+            elif method == "sendMediaGroup":
+                self.assertEqual(json["chat_id"], 23)
+                self.assertNotIn("business_connection_id", json)
+                result = [message(next(ids), media_group_id="copy") for _ in json["media"]]
             else:
                 self.assertIn(method, ("sendPhoto", "sendMessage"))
                 self.assertEqual(json["chat_id"], 23)
@@ -603,6 +608,64 @@ class ButtonTests(unittest.TestCase):
                             local_text=self.offline, context=context, background=background)
         self.addCleanup(controls.close)
         return controls, requests, session
+
+    def finish_album(self):
+        with patch("t3po.controls.time.monotonic", return_value=time.monotonic() + 2):
+            self.ctrl.flush()
+
+    def test_four_album_photos_across_polls_form_one_private_grid_with_selective_ocr(self):
+        from t3po.relay import Relay
+        controls, requests, session = self.telegram_controls(background=True)
+        controls.relay = Relay(controls.mirror, sender=Mock())
+        controls.mirror.contact_name = "Example contact"
+        with patch("t3po.controls.time.monotonic", return_value=1000) as clock:
+            for mid in range(11, 15):
+                clock.return_value += 0.4
+                photo = [dict(PHOTO[1], file_id=f"file_{mid}")]
+                controls.handle(live(mid, photo=photo, media_group_id="source",
+                                     caption="First" if mid == 11 else ""))
+                controls.flush()
+                self.assertTrue(controls.pending)
+                self.assertFalse(any(method.startswith("send") for method, _ in requests))
+            clock.return_value += 1.1
+            controls.flush()
+        self.assertFalse(controls.pending)
+        posts = [(method, data) for method, data in requests if method.startswith("send")]
+        self.assertEqual([method for method, _ in posts], ["sendMediaGroup"])
+        self.assertEqual(posts[0][1]["media"], [
+            {"type": "photo", "media": "file_11", "caption": "First"},
+            {"type": "photo", "media": "file_12"}, {"type": "photo", "media": "file_13"},
+            {"type": "photo", "media": "file_14"}])
+        self.assertNotIn("reply_markup", posts[0][1])
+        self.assertEqual(self.db.execute("SELECT original,private FROM relay_routes ORDER BY original").fetchall(),
+                         [(11, 100), (12, 101), (13, 102), (14, 103)])
+        self.assertNotIn("source", "\n".join(self.db.iterdump()))
+        session.get.assert_not_called()
+        self.cloud.photo.assert_not_called()
+        requests.clear()
+        target = message(102, photo=[dict(PHOTO[1], file_id="file_13")], media_group_id="copy")
+        controls.handle(command("/ocr", date=int(time.time()), reply_to_message=target))
+        self.assertEqual([name for name, _ in requests], ["getFile", "sendMessage"])
+        self.assertEqual(requests[0][1]["file_id"], "file_13")
+        self.assertEqual(requests[1][1]["reply_parameters"]["message_id"], 102)
+        self.cloud.photo.assert_called_once_with(b"data")
+        controls.relay.sender.send.assert_not_called()
+
+    def test_three_album_photos_stay_separate_after_quiet_period(self):
+        controls, requests, _ = self.telegram_controls(background=True)
+        with patch("t3po.controls.time.monotonic", return_value=100) as clock:
+            for mid in range(1, 4):
+                controls.handle(live(mid, photo=PHOTO, media_group_id="small"))
+            controls.flush()
+            self.assertTrue(controls.pending)
+            clock.return_value += 1.1
+            controls.flush()
+        self.assertFalse(controls.pending)
+        posts = [(method, data) for method, data in requests if method.startswith("send")]
+        self.assertEqual([method for method, _ in posts], ["sendPhoto"] * 3)
+        for _, data in posts:
+            self.assertNotIn("reply_markup", data)
+            self.assertNotIn("caption", data)
 
     def test_album_photos_across_polls_have_no_buttons_and_only_selected_photo_is_read(self):
         controls, requests, session = self.telegram_controls(background=True)
@@ -635,12 +698,15 @@ class ButtonTests(unittest.TestCase):
 
     def test_album_captions_keep_translation_and_failure_notice_without_a_sender_line(self):
         self.ctrl.handle(live(photo=PHOTO, media_group_id="album", caption="Добрий день!"))
+        self.finish_album()
         self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "Good day!\n➖➖➖➖➖\nДобрий день!")
         self.cloud.translate.side_effect = RuntimeError()
         self.offline.return_value = ""
         self.ctrl.handle(live(12, photo=PHOTO, media_group_id="album", caption="Привіт"))
+        self.finish_album()
         self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "[Text translation unavailable]\nПривіт")
         self.ctrl.handle(live(13, who=23, photo=PHOTO, media_group_id="other", caption="You\nHello"))
+        self.finish_album()
         self.assertEqual(self.api.send_media.call_args.kwargs["caption"], "You\nHello")
         self.api.download.assert_not_called()
 
